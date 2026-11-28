@@ -45,7 +45,9 @@ writable), a system-call filter, and IPv4/IPv6/Unix sockets only.
 ## Installing
 
 `install.sh` runs as root. Verify `SHA256SUMS` and `install.sh` with
-`gh attestation verify` first ([install.md](install.md)); the installer then
+`gh attestation verify` first when the release has attestations (they need
+the repository variable `ATTESTATIONS=true` and a GitHub plan that offers
+them for private repositories; [install.md](install.md)); the installer then
 copies the binary and the unit into a root-only directory, checks the copies
 against exactly one `SHA256SUMS` line each, and installs from there. It
 refuses a panel with the default `admin/admin` login and never takes the

@@ -43,7 +43,7 @@ API = os.environ["E2E_API"]            # the Core API through Nginx, e.g. http:/
 MAILPIT = os.environ["E2E_MAILPIT"]    # e.g. http://127.0.0.1:18025
 PROJECT = os.environ["COMPOSE_PROJECT_NAME"]
 CORE_DIR = os.environ["CORE_DIR"]
-AGENT_BIN = os.environ["AGENT_BIN"]
+AGENT_IMAGE = os.environ["AGENT_IMAGE"]  # the Agent's release image (Dockerfile)
 XUI_IMAGE = os.environ["XUI_IMAGE"]
 WORK = os.environ["E2E_WORK"]
 CURL = "curlimages/curl:8.17.0"
@@ -316,31 +316,38 @@ def main():
     token = api("POST", f"/api/v1/admin/nodes/{node_id}/enrolment-token", admin)["token"]
 
     step("Agent: check, enrol, run")
+    # Laid out as docs/install.md#docker: the configuration read-only, the
+    # state in its own volume at the default STATE_DIR.
     cfgdir = os.path.join(WORK, "agent")
+    statedir = os.path.join(WORK, "agent-state")
     # Secrets stay readable by the Agent's user only (a dedicated, unused
     # uid, not a shared one like nobody).
     old = os.umask(0o077)
     try:
-        os.makedirs(os.path.join(cfgdir, "state"), exist_ok=True)
+        os.makedirs(cfgdir, exist_ok=True)
+        os.makedirs(statedir, exist_ok=True)
         os.chmod(cfgdir, 0o700)
+        os.chmod(statedir, 0o700)
         shutil.copy(os.path.join(CORE_DIR, "secrets/pki/root/root.crt"), os.path.join(cfgdir, "core-ca.pem"))
         shutil.copy(os.path.join(WORK, f"{NODE}.token"), os.path.join(cfgdir, "xui-token"))
     finally:
         os.umask(old)
     with open(os.path.join(cfgdir, "agent.conf"), "w") as f:
         f.write("CORE_ADDR=nodegw:9443\nCORE_CA_FILE=/etc/routevpn-agent/core-ca.pem\n"
-                f"XUI_URL={PANEL}\nXUI_TOKEN_FILE=/etc/routevpn-agent/xui-token\nSTATE_DIR=/etc/routevpn-agent/state\n"
+                f"XUI_URL={PANEL}\nXUI_TOKEN_FILE=/etc/routevpn-agent/xui-token\n"
                 "HANDSHAKE_INTERVAL=5s\nUSAGE_INTERVAL=10s\nDRIFT_INTERVAL=30s\nLOG_LEVEL=info\n")
     old = os.umask(0o077)
     with open(os.path.join(cfgdir, "token"), "w") as f:
         f.write(token + "\n")
     os.umask(old)
     # The Agent runs unprivileged, as under systemd (User=routevpn-agent).
-    for root, dirs, files in os.walk(cfgdir):
-        for x in [root] + [os.path.join(root, y) for y in files]:
-            os.chown(x, AGENT_UID, AGENT_UID)
-    run = ["docker", "run", "--rm", "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL", "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro",
-           "-v", f"{cfgdir}:/etc/routevpn-agent", "debian:13-slim", "/usr/local/bin/routevpn-agent"]
+    for top in (cfgdir, statedir):
+        for root, dirs, files in os.walk(top):
+            for x in [root] + [os.path.join(root, y) for y in files]:
+                os.chown(x, AGENT_UID, AGENT_UID)
+    volumes = ["-v", f"{cfgdir}:/etc/routevpn-agent:ro", "-v", f"{statedir}:/var/lib/routevpn-agent"]
+    run = ["docker", "run", "--rm", "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL",
+           *volumes, AGENT_IMAGE]
     out = subprocess.run(run + ["check", "--config", "/etc/routevpn-agent/agent.conf"], capture_output=True, text=True).stdout
     print(out)
     check("reachable, version 3.10.0, settings safe" in out and 'engine "default": inbound port 51820, 10.70.0.0/24, fd70::/120' in out
@@ -353,8 +360,7 @@ def main():
     check(again.returncode != 0 and "already enrolled" in again.stderr, "a second enrolment is refused without --force")
     sh("docker", "rm", "-f", AGENT, check_rc=False)
     sh("docker", "run", "-d", "--name", AGENT, "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL",
-       "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro", "-v", f"{cfgdir}:/etc/routevpn-agent", "debian:13-slim",
-       "/usr/local/bin/routevpn-agent", "run", "--config", "/etc/routevpn-agent/agent.conf")
+       *volumes, AGENT_IMAGE, "run", "--config", "/etc/routevpn-agent/agent.conf")
 
     def healthy():
         n = api("GET", f"/api/v1/admin/nodes/{node_id}", admin)

@@ -42,12 +42,19 @@ check that it was built by this repository's release workflow, and run the
 installer as root:
 
 ```sh
+gh release download vX.Y.Z --repo rtlbd/routevpn-agent
 gh attestation verify SHA256SUMS --repo rtlbd/routevpn-agent
 gh attestation verify install.sh --repo rtlbd/routevpn-agent
 ```
 
 (`install.sh` checks the binary and the unit against `SHA256SUMS` itself;
 these two checks make `SHA256SUMS` and the installer trustworthy.)
+
+The attestations exist only for releases built with the repository variable
+`ATTESTATIONS=true`; the release notes say which. GitHub offers them for
+private repositories only on some plans. Without them, `gh release download`
+(authenticated HTTPS from this repository's releases) is the only check, and
+`sha256sum -c SHA256SUMS` only confirms that the files match each other.
 
 ```sh
 sudo ./install.sh --core core.example.com:9443 --ca-file root.crt --secure-panel
@@ -122,3 +129,46 @@ them or you delete them.
 If the node's identity is lost or its certificate expired (it renews itself
 well before expiry while it can reach the Core), issue a new enrolment token
 and run `sudo -u routevpn-agent routevpn-agent enroll --force`.
+
+## Docker
+
+Every release also publishes the Agent as a container image,
+`ghcr.io/rtlbd/routevpn-agent:vX.Y.Z` (linux/amd64 and linux/arm64): the
+release binary on distroless/static, running as `nonroot` (uid 65532). The
+end-to-end test runs the Agent from this image. The supported install is
+`install.sh` with systemd (above); in Docker you do the installer's steps
+yourself, and systemd's sandbox is replaced by the container's.
+
+Pull it by the digest in the release notes. Logging in needs a token with
+`read:packages` while the package is private.
+
+```sh
+IMAGE=ghcr.io/rtlbd/routevpn-agent@sha256:...   # from the release notes
+sudo install -d -m 0750 -o root -g 65532 /etc/routevpn-agent
+sudo install -d -m 0700 -o 65532 -g 65532 /var/lib/routevpn-agent
+sudo install -m 0644 root.crt /etc/routevpn-agent/core-ca.pem
+# The 3x-ui API token, readable by the Agent only:
+sudo sh -c 'x-ui setting -getApiToken -tokenName routevpn-agent -tokenScope admin |
+  sed -n "s/^apiToken: *//p" > /etc/routevpn-agent/xui-token'
+sudo chown 65532:65532 /etc/routevpn-agent/xui-token && sudo chmod 0600 /etc/routevpn-agent/xui-token
+```
+
+Write `/etc/routevpn-agent/agent.conf` (mode 0640, `root:65532`) with at
+least `CORE_ADDR` and `XUI_URL` ([configuration.md](configuration.md)); the
+file paths default to the ones above. Bind the panel to loopback and turn
+the public subscription server off first: there is no `--secure-panel` here,
+and the Agent refuses an unsafe panel. Then check, enrol (the token is read
+from the terminal, hidden) and start it, in the host's network namespace so
+that it reaches the panel on 127.0.0.1:
+
+```sh
+run="docker run --rm --network host --cap-drop ALL -v /etc/routevpn-agent:/etc/routevpn-agent:ro -v /var/lib/routevpn-agent:/var/lib/routevpn-agent"
+$run "$IMAGE" check
+$run -it "$IMAGE" enroll
+docker run -d --name routevpn-agent --restart unless-stopped --network host --cap-drop ALL \
+  -v /etc/routevpn-agent:/etc/routevpn-agent:ro -v /var/lib/routevpn-agent:/var/lib/routevpn-agent "$IMAGE"
+```
+
+The container's default command is `run`. Its health and traffic figures are
+the host's (`/proc` and the host's network interfaces). To upgrade, start a
+new container from the new release's digest with the same volumes.
