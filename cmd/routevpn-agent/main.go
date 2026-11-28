@@ -135,6 +135,9 @@ func enroll(args []string) error {
 	tokenFile := fs.String("token-file", "", "file holding the enrolment token (default: read it from standard input)")
 	force := fs.Bool("force", false, "enrol again although this node is enrolled (re-enrolment)")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return errors.New("the enrolment token is never taken from the command line, where other users can see it: use --token-file FILE or standard input")
+	}
 	cfg, err := config.Load(*path)
 	if err != nil {
 		return err

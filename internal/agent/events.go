@@ -19,7 +19,7 @@ func usable(v *engine.View, err error) bool { return err == nil && v != nil && v
 // handshakeLoop reports peers whose latest handshake advanced.
 func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 	last := map[string]int64{}
-	for sleep(ctx, a.o.Config.HandshakeInterval) {
+	for a.sleep(ctx, a.o.Config.HandshakeInterval) {
 		v, err := a.currentView()
 		if !usable(v, err) {
 			continue
@@ -70,7 +70,7 @@ func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 // usageLoop reports cumulative traffic counters (3x-ui's persistent
 // per-client totals) of peers whose counters changed.
 func (a *Agent) usageLoop(ctx context.Context, _ *gateway.Conn) {
-	for sleep(ctx, a.o.Config.UsageInterval) {
+	for a.sleep(ctx, a.o.Config.UsageInterval) {
 		v, err := a.currentView()
 		if !usable(v, err) {
 			continue
@@ -123,7 +123,7 @@ func (a *Agent) usageLoop(ctx context.Context, _ *gateway.Conn) {
 // driftLoop compares what the Agent applied with what the panel holds and
 // asks the Core to reconcile the peers that differ.
 func (a *Agent) driftLoop(ctx context.Context, _ *gateway.Conn) {
-	for sleep(ctx, a.o.Config.DriftInterval) {
+	for a.sleep(ctx, a.o.Config.DriftInterval) {
 		ids, err := a.Drift(ctx)
 		if err != nil || len(ids) == 0 {
 			continue

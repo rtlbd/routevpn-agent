@@ -249,7 +249,21 @@ func (p *processor) reconcile(ctx context.Context, id string, view *engine.View,
 	if err := p.st.SetAppliedMany(applied); err != nil {
 		return failure(id, err)
 	}
-	if err := p.st.Forget(out.RemovedIDs); err != nil {
+	// The engine now holds no client for a peer outside the desired set:
+	// forget those it removed and also those already gone (removed by hand,
+	// or a revocation whose record was lost), which would otherwise be
+	// reported as drifted, and reconciled again, forever.
+	recorded, err := p.st.AllApplied()
+	if err != nil {
+		return failure(id, err)
+	}
+	forget := append([]string(nil), out.RemovedIDs...)
+	for pid := range recorded {
+		if _, ok := byID[pid]; !ok {
+			forget = append(forget, pid)
+		}
+	}
+	if err := p.st.Forget(forget); err != nil {
 		return failure(id, err)
 	}
 	if err := p.st.NewUsageEpoch(out.Recreated...); err != nil {

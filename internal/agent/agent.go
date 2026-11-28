@@ -11,8 +11,11 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -55,6 +58,8 @@ type Agent struct {
 	log  *slog.Logger
 	now  func() time.Time
 	proc *processor
+	// sleep waits between loop rounds (tests replace it).
+	sleep func(context.Context, time.Duration) bool
 
 	mu           sync.Mutex
 	view         *engine.View
@@ -77,7 +82,7 @@ func New(o Options) *Agent {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	a := &Agent{o: o, log: o.Log, now: o.Now, interval: 15 * time.Second}
+	a := &Agent{o: o, log: o.Log, now: o.Now, sleep: sleep, interval: 15 * time.Second}
 	a.proc = newProcessor(o.Engine, o.Store, o.Log, o.Now)
 	return a
 }
@@ -217,6 +222,18 @@ func firstLine(s []string) string {
 	return fmt.Sprintf("%s (and %d more)", s[0], len(s)-1)
 }
 
+// printable replaces control characters (Xray's error is often several log
+// lines) and invalid UTF-8 with spaces: the Core refuses a heartbeat whose
+// engine_message has either.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
 // heartbeatRequest builds a heartbeat from the latest view and metrics.
 func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 	v, err := a.currentView()
@@ -235,7 +252,7 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 		// degraded status would take the whole node out of scheduling.
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_OK, firstLine(v.Problems)
 	}
-	req.EngineMessage = truncate(req.EngineMessage, 200)
+	req.EngineMessage = truncate(printable(req.EngineMessage), 200)
 	if err == nil && v.Fatal == "" && len(v.Engines) > 0 {
 		if needsEngines(v) {
 			for _, e := range v.EngineList() {
@@ -278,7 +295,7 @@ func (a *Agent) refused(err error) bool {
 
 func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 	wait := time.Duration(0)
-	for sleep(ctx, wait) {
+	for a.sleep(ctx, wait) {
 		resp, err := conn.Heartbeat(ctx, a.heartbeatRequest())
 		if err != nil {
 			if ctx.Err() != nil {
@@ -311,7 +328,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 // streamLoop keeps the Connect stream open and processes its commands.
 func (a *Agent) streamLoop(ctx context.Context, conn *gateway.Conn) {
 	wait := time.Duration(0)
-	for sleep(ctx, wait) {
+	for a.sleep(ctx, wait) {
 		start := a.now()
 		err := a.runStream(ctx, conn)
 		if ctx.Err() != nil {
@@ -433,7 +450,7 @@ func (a *Agent) observeRestart(v *engine.View) (bool, int64) {
 
 // monitorLoop refreshes the engine view and reports engine restarts.
 func (a *Agent) monitorLoop(ctx context.Context, _ *gateway.Conn) {
-	for sleep(ctx, 30*time.Second) {
+	for a.sleep(ctx, 30*time.Second) {
 		v := a.refreshView(ctx)
 		if v == nil || v.Fatal != "" {
 			continue
@@ -456,7 +473,7 @@ func (a *Agent) monitorLoop(ctx context.Context, _ *gateway.Conn) {
 // renewLoop renews the certificate at renew_after with a new key.
 func (a *Agent) renewLoop(ctx context.Context, conn *gateway.Conn) {
 	wait := time.Minute
-	for sleep(ctx, wait) {
+	for a.sleep(ctx, wait) {
 		leaf := a.o.Identity.Leaf()
 		if leaf == nil {
 			wait = time.Minute
@@ -517,7 +534,7 @@ func (a *Agent) renew(ctx context.Context, conn *gateway.Conn) error {
 
 // housekeeping prunes old tombstones daily.
 func (a *Agent) housekeeping(ctx context.Context, _ *gateway.Conn) {
-	for sleep(ctx, time.Hour) {
+	for a.sleep(ctx, time.Hour) {
 		if n, err := a.o.Store.PruneTombstones(a.now()); err != nil {
 			a.log.Warn("pruning tombstones failed", slog.String("error", err.Error()))
 		} else if n > 0 {
