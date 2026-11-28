@@ -47,6 +47,28 @@ by default (`runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runne
 set the repository variable `RUNS_ON` (a JSON array) to use other runners.
 Runners need Docker, make, bash, curl, tar and sha256sum; Go is installed by
 `actions/setup-go`. The systemd unit check needs `systemd-analyze` and is
-skipped with a warning without it. Releases (`release.yml`) run on a fresh
+skipped with a warning without it.
+
+`.github/workflows/e2e.yml` runs `make test-e2e` against the Core on every
+pull request and push to `main`: it checks out routevpn-core (`main`, or the
+repository variables `CORE_REPOSITORY` and `CORE_REF`), builds and starts its
+Compose stack with throwaway secrets and its own host ports, and runs the
+test. Runs are serialised (`concurrency: agent-e2e`). routevpn-core's
+`agent-e2e.yml` runs the same test from the Core's side, against the Agent's
+`main`.
+
+The Core is a private repository, so this job needs read access to it, once:
+
+1. `ssh-keygen -t ed25519 -N '' -C routevpn-agent-e2e -f core-deploy`
+2. routevpn-core → Settings → Deploy keys → Add deploy key: paste
+   `core-deploy.pub`, leave "Allow write access" off.
+3. routevpn-agent → Settings → Secrets and variables → Actions → New
+   repository secret `CORE_DEPLOY_KEY`: paste `core-deploy`. Delete both
+   files afterwards.
+
+If the runners cannot reach github.com over SSH, use the secret
+`CORE_READ_TOKEN` instead: a fine-grained token with Contents: read on
+routevpn-core only. Without either secret the job fails and says what is
+missing. Releases (`release.yml`) run on a fresh
 GitHub-hosted VM (`RELEASE_RUNS_ON`, default `["ubuntu-latest"]`), never on
 runners that also run pull-request jobs.

@@ -1,0 +1,118 @@
+# End-to-end test of the Agent with the real RouteVPN Core (test/e2e): the
+# Core's Compose stack built from routevpn-core, a real 3x-ui v3.10.0 node
+# with the Agent, and a real AmneziaWG client. See docs/testing.md.
+#
+# Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
+# defaults to ["self-hosted","docker-runner"], like routevpn-core's CI.
+#
+# The Core is a private repository: this workflow reads it with a read-only
+# deploy key in the secret CORE_DEPLOY_KEY (or, instead, a token that can
+# only read that repository in CORE_READ_TOKEN). Repository variables
+# CORE_REPOSITORY and CORE_REF choose the Core and its ref (default
+# rtlbd/routevpn-core at main).
+
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time: the test uses fixed container names and a fixed network.
+concurrency:
+  group: agent-e2e
+  cancel-in-progress: false
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  e2e:
+    name: End-to-end with the Core
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    timeout-minutes: 45
+    env:
+      CORE_REPOSITORY: ${{ vars.CORE_REPOSITORY || 'rtlbd/routevpn-core' }}
+      CORE_REF: ${{ vars.CORE_REF || 'main' }}
+      HAS_CORE_KEY: ${{ secrets.CORE_DEPLOY_KEY != '' }}
+      HAS_CORE_TOKEN: ${{ secrets.CORE_READ_TOKEN != '' }}
+      # A project and host ports of its own, so this job cannot collide with
+      # routevpn-core's e2e job or other stacks on the same Docker host.
+      COMPOSE_PROJECT_NAME: rv-agent-e2e-${{ github.run_id }}
+      ROUTEVPN_IMAGE: routevpn-core:agent-e2e-${{ github.run_id }}
+      HTTP_PORT: "28080"
+      POSTGRES_HOST_PORT: "25432"
+      VALKEY_HOST_PORT: "26379"
+      MAILPIT_UI_PORT: "28025"
+      MAILPIT_SMTP_PORT: "21025"
+      NODEGW_PORT: "29443"
+      PROMETHEUS_PORT: "29090"
+      GRAFANA_PORT: "23000"
+    steps:
+      - name: Check access to the Core
+        run: |
+          if [ "$HAS_CORE_KEY" != true ] && [ "$HAS_CORE_TOKEN" != true ]; then
+            echo "::error::Add a read-only deploy key of $CORE_REPOSITORY as the secret CORE_DEPLOY_KEY (docs/testing.md#ci)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: agent
+          persist-credentials: false
+      - name: Check out the Core (deploy key)
+        if: env.HAS_CORE_KEY == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CORE_REPOSITORY }}
+          ref: ${{ env.CORE_REF }}
+          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
+          path: core
+          persist-credentials: false
+      - name: Check out the Core (token)
+        if: env.HAS_CORE_KEY != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CORE_REPOSITORY }}
+          ref: ${{ env.CORE_REF }}
+          token: ${{ secrets.CORE_READ_TOKEN }}
+          path: core
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: |
+            agent/go.sum
+            core/go.sum
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Python dependency of the test driver
+        run: python -m pip install --disable-pip-version-check cryptography==50.0.1
+      - name: Core version
+        working-directory: core
+        run: git log -1 --format='Core %H (%s)'
+      - name: Core secrets and development PKI (throwaway)
+        working-directory: core
+        run: ./scripts/gen-dev-env.sh
+      - name: Start the Core stack
+        working-directory: core
+        run: docker compose up -d --build --wait --wait-timeout 300
+      - name: End-to-end test
+        working-directory: agent
+        run: CORE_DIR="$GITHUB_WORKSPACE/core" make test-e2e
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker logs rv-e2e-agent 2>&1 | tail -n 200 || true
+          (cd core && docker compose logs --no-color --tail 200) || true
+      - name: Tear down
+        if: always()
+        run: |
+          for c in rv-e2e-agent rv-e2e-client rv-e2e-sink rv-e2e-node; do docker rm -f "$c" >/dev/null 2>&1 || true; done
+          docker network rm rv-e2e-tun >/dev/null 2>&1 || true
+          (cd core && docker compose down -v) || true
+          docker rmi "$ROUTEVPN_IMAGE" >/dev/null 2>&1 || true
