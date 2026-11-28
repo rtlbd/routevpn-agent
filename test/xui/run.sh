@@ -25,14 +25,24 @@ image=$(test/xui/image.sh)
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" --cap-add NET_ADMIN --device /dev/net/tun --entrypoint sh "$image" -c \
   '/usr/local/x-ui/x-ui setting -port 2053 -webBasePath rvtest -listenIP 127.0.0.1 >/dev/null 2>&1; exec /usr/local/x-ui/x-ui run' >/dev/null
+# panel_down explains a panel container that is not running (it crashed,
+# or something on the Docker host stopped or removed it) and fails.
+panel_down() {
+  echo "test-xui: the 3x-ui container $name is not running:" >&2
+  docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$name" >&2 ||
+    echo "test-xui: the container no longer exists (removed by someone else?)" >&2
+  docker logs --tail 40 "$name" >&2 || true
+  exit 1
+}
 for _ in $(seq 1 30); do
   docker exec "$name" /usr/local/x-ui/x-ui setting -show >/dev/null 2>&1 && break
   sleep 1
 done
 sleep 3
+[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ] || panel_down
 (umask 077 && docker exec "$name" /usr/local/x-ui/x-ui setting -getApiToken -tokenName routevpn-test -tokenScope admin |
   sed -n 's/^apiToken: //p' > "$work/token")
-[ -s "$work/token" ] || { echo "test-xui: no API token" >&2; exit 1; }
+[ -s "$work/token" ] || { echo "test-xui: no API token" >&2; panel_down; }
 
 # in_panel runs a test binary in a container that shares the panel's network
 # namespace. Files are copied in with docker cp rather than bind-mounted:
@@ -57,6 +67,7 @@ CGO_ENABLED=0 go test -c -tags xui -o "$work/settings.test" ./test/xui
 in_panel settings.test -test.run TestPrepare >/dev/null
 docker restart "$name" >/dev/null
 sleep 6
+[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ] || panel_down
 
 CGO_ENABLED=0 go test -c -tags xui -o "$work/engine.test" ./internal/engine
 in_panel engine.test -test.v -test.count=1 -test.run "${XUI_TEST_RUN:-TestRealPanel}"
