@@ -369,7 +369,7 @@ func TestLoadRoots(t *testing.T) {
 		t.Fatal("pool does not hold exactly the CA")
 	}
 
-	if _, err := LoadRoots(filepath.Join(t.TempDir(), "missing.pem")); err == nil || !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "core CA: ") {
+	if _, err := LoadRoots(filepath.Join(t.TempDir(), "missing.pem")); err == nil || !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "CA file: ") {
 		t.Fatalf("LoadRoots(missing) = %v", err)
 	}
 	p := filepath.Join(t.TempDir(), "junk.pem")

@@ -3,6 +3,7 @@ package xui
 import (
 	"bufio"
 	"context"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,6 +27,13 @@ type Option func(*Client)
 // WithPanelOwner sets the user ID that must own the panel's socket (0, root,
 // by default: 3x-ui runs as root). Tests use it with their own user ID.
 func WithPanelOwner(uid uint32) Option { return func(c *Client) { c.ownerUID = uid } }
+
+// WithServerName sets the panel's own name: the Host header of every
+// request (3x-ui's domain check) and, for https, the name its certificate
+// must carry. roots verifies that certificate (nil: the system's roots).
+func WithServerName(name string, roots *x509.CertPool) Option {
+	return func(c *Client) { c.serverName, c.roots = name, roots }
+}
 
 // withProcNet points the socket check at another /proc/net (tests).
 func withProcNet(dir string) Option { return func(c *Client) { c.procNet = dir } }

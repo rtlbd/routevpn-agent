@@ -35,6 +35,14 @@ type Config struct {
 	XUIURL string
 	// XUITokenFile holds the 3x-ui API token (admin scope).
 	XUITokenFile string
+	// XUIServerName is the panel's own name (its domain) when it has one:
+	// sent as the Host header (3x-ui's webDomain check) and checked
+	// against an https panel's certificate. The connection still goes to
+	// XUIURL's loopback address.
+	XUIServerName string
+	// XUICAFile verifies an https panel's certificate instead of the
+	// system's roots (a private CA).
+	XUICAFile string
 	// Engines maps engine IDs to AmneziaWG inbound ports. Empty means:
 	// the only AmneziaWG inbound is the engine "default".
 	Engines map[string]int
@@ -48,12 +56,14 @@ type Config struct {
 	XUITimeout        time.Duration
 }
 
+var serverNamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.:-]{0,251}[A-Za-z0-9])?$`)
+
 // EngineIDPattern is the Core's rule for engine IDs.
 var EngineIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 var keys = map[string]bool{
 	"CORE_ADDR": true, "CORE_SERVER_NAME": true, "CORE_CA_FILE": true,
-	"XUI_URL": true, "XUI_TOKEN_FILE": true, "ENGINES": true,
+	"XUI_URL": true, "XUI_TOKEN_FILE": true, "XUI_SERVER_NAME": true, "XUI_CA_FILE": true, "ENGINES": true,
 	"STATE_DIR": true, "LOG_LEVEL": true,
 	"HANDSHAKE_INTERVAL": true, "USAGE_INTERVAL": true, "DRIFT_INTERVAL": true, "XUI_TIMEOUT": true,
 }
@@ -134,6 +144,8 @@ func FromValues(v map[string]string) (*Config, error) {
 		CoreCAFile:        get("CORE_CA_FILE", "/etc/routevpn-agent/core-ca.pem"),
 		XUIURL:            get("XUI_URL", ""),
 		XUITokenFile:      get("XUI_TOKEN_FILE", "/etc/routevpn-agent/xui-token"),
+		XUIServerName:     get("XUI_SERVER_NAME", ""),
+		XUICAFile:         get("XUI_CA_FILE", ""),
 		StateDir:          get("STATE_DIR", "/var/lib/routevpn-agent"),
 		LogLevel:          get("LOG_LEVEL", "info"),
 		HandshakeInterval: dur("HANDSHAKE_INTERVAL", 15*time.Second, 5*time.Second, 10*time.Minute),
@@ -168,6 +180,12 @@ func FromValues(v map[string]string) (*Config, error) {
 		errs = append(errs, fmt.Errorf("XUI_URL: %w", err))
 	}
 
+	if c.XUIServerName != "" && !serverNamePattern.MatchString(c.XUIServerName) {
+		errs = append(errs, errors.New("XUI_SERVER_NAME: must be a host name or an IP address"))
+	}
+	if c.XUICAFile != "" && !strings.HasPrefix(c.XUIURL, "https://") {
+		errs = append(errs, errors.New("XUI_CA_FILE: only for an https:// XUI_URL"))
+	}
 	if s := get("ENGINES", ""); s != "" {
 		m, err := ParseEngines(s)
 		if err != nil {

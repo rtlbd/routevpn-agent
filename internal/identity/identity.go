@@ -173,11 +173,11 @@ func LoadNode(dir string) (*Node, error) {
 func LoadRoots(path string) (*x509.CertPool, error) {
 	raw, err := os.ReadFile(path) //nolint:gosec // the CA file named by the configuration
 	if err != nil {
-		return nil, fmt.Errorf("core CA: %w", err)
+		return nil, fmt.Errorf("CA file: %w", err)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(raw) {
-		return nil, fmt.Errorf("core CA %s: no PEM certificates", path)
+		return nil, fmt.Errorf("CA file %s: no PEM certificates", path)
 	}
 	return pool, nil
 }

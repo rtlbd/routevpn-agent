@@ -7,6 +7,8 @@ package xui
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,8 +45,10 @@ type Client struct {
 	token string
 	hc    *http.Client
 
-	ownerUID uint32 // who must own the panel's socket (root)
-	procNet  string
+	ownerUID   uint32 // who must own the panel's socket (root)
+	procNet    string
+	serverName string
+	roots      *x509.CertPool
 }
 
 // New returns a client for the panel at baseURL (including its base path).
@@ -63,7 +67,8 @@ func New(baseURL, token string, timeout time.Duration, opts ...Option) (*Client,
 		Timeout: timeout,
 		// The panel is local; never use a proxy, never follow
 		// redirects (a redirect means a login page, not the API).
-		Transport: &http.Transport{Proxy: nil, DialContext: c.dialChecked, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second},
+		Transport: &http.Transport{Proxy: nil, DialContext: c.dialChecked, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second,
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: c.serverName, RootCAs: c.roots}},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -97,6 +102,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, form url
 	if err != nil {
 		return err
 	}
+	if c.serverName != "" {
+		req.Host = c.serverName
+	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("Accept", "application/json")
 	if ctype != "" {
@@ -121,6 +129,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, form url
 		return fmt.Errorf("%w: reading %s: %w", ErrUnavailable, path, err)
 	}
 	switch {
+	case resp.StatusCode == http.StatusForbidden && len(bytes.TrimSpace(raw)) == 0:
+		// 3x-ui's domain check answers an empty 403 to a wrong Host.
+		return fmt.Errorf("%w (HTTP 403 on %s: if the panel has a domain set, put it in XUI_SERVER_NAME)", ErrUnauthorized, path)
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return fmt.Errorf("%w (HTTP %d on %s)", ErrUnauthorized, resp.StatusCode, path)
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:

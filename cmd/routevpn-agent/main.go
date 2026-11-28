@@ -14,6 +14,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
@@ -110,7 +113,28 @@ func panelClient(cfg *config.Config) (*xui.Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("3x-ui API token: %w", err)
 	}
-	return xui.New(cfg.XUIURL, token, cfg.XUITimeout)
+	var opts []xui.Option
+	if cfg.XUIServerName != "" || cfg.XUICAFile != "" {
+		var roots *x509.CertPool
+		if cfg.XUICAFile != "" {
+			if roots, err = identity.LoadRoots(cfg.XUICAFile); err != nil {
+				return nil, fmt.Errorf("XUI_CA_FILE: %w", err)
+			}
+		}
+		opts = append(opts, xui.WithServerName(cfg.XUIServerName, roots))
+	}
+	return xui.New(cfg.XUIURL, token, cfg.XUITimeout, opts...)
+}
+
+// clean makes text from the panel or the Core safe for a terminal: control
+// characters (escape sequences) and invalid UTF-8 become spaces.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // readToken reads the enrolment token from a file or standard input; it is
@@ -219,6 +243,9 @@ func enroll(args []string) error {
 	if err != nil {
 		return fmt.Errorf("enrolment refused by the Core: %w", err)
 	}
+	if !engine.ValidPeerID(resp.GetNodeId()) { // node IDs are UUIDs, like peer IDs
+		return errors.New("the Core returned an invalid node ID")
+	}
 	ic := resp.GetCertificate()
 	cert, err := identity.Build(key, ic.GetCertificateDer(), ic.GetChainDer())
 	if err != nil {
@@ -238,13 +265,15 @@ type checker struct {
 	failed bool
 }
 
-func (c *checker) ok(format string, a ...any) { fmt.Printf("  ok    "+format+"\n", a...) }
+func (c *checker) ok(format string, a ...any) {
+	fmt.Println("  ok    " + clean(fmt.Sprintf(format, a...)))
+}
 func (c *checker) warn(format string, a ...any) {
-	fmt.Printf("  WARN  "+format+"\n", a...)
+	fmt.Println("  WARN  " + clean(fmt.Sprintf(format, a...)))
 }
 func (c *checker) fail(format string, a ...any) {
 	c.failed = true
-	fmt.Printf("  FAIL  "+format+"\n", a...)
+	fmt.Println("  FAIL  " + clean(fmt.Sprintf(format, a...)))
 }
 
 func check(args []string) error {
@@ -334,7 +363,7 @@ func statusCmd(args []string) error {
 		fmt.Println("Not enrolled.")
 		return nil
 	}
-	fmt.Printf("Node:        %s\nCore:        %s\nEnrolled:    %s\n", n.NodeID, n.CoreAddr, n.EnrolledAt.Format(time.RFC3339))
+	fmt.Printf("Node:        %s\nCore:        %s\nEnrolled:    %s\n", clean(n.NodeID), clean(n.CoreAddr), n.EnrolledAt.Format(time.RFC3339))
 	if cert, err := identity.Load(cfg.StateDir); err == nil {
 		fmt.Printf("Certificate: valid until %s\n", cert.Leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
@@ -343,7 +372,7 @@ func statusCmd(args []string) error {
 		defer cancel()
 		if v, err := engine.NewXUI(client, cfg.Engines).Inspect(ctx); err == nil && v.Fatal == "" {
 			for _, e := range v.EngineList() {
-				fmt.Printf("Engine:      %s (port %d, %s)\n", e.ID, e.ListenPort, e.IPv4)
+				fmt.Printf("Engine:      %s (port %d, %s)\n", clean(e.ID), e.ListenPort, e.IPv4)
 			}
 		}
 	}

@@ -80,6 +80,7 @@ type fakeCore struct {
 	caKey  *ecdsa.PrivateKey
 	caFile string
 	addr   string
+	nodeID string // answered instead of testNodeID when set
 
 	mu       sync.Mutex
 	requests []*agentv1.RegisterNodeRequest
@@ -157,7 +158,11 @@ func (c *fakeCore) RegisterNode(ctx context.Context, req *agentv1.RegisterNodeRe
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &agentv1.RegisterNodeResponse{NodeId: testNodeID, Certificate: &agentv1.IssuedCertificate{CertificateDer: der,
+	nodeID := testNodeID
+	if c.nodeID != "" {
+		nodeID = c.nodeID
+	}
+	return &agentv1.RegisterNodeResponse{NodeId: nodeID, Certificate: &agentv1.IssuedCertificate{CertificateDer: der,
 		ChainDer: [][]byte{c.caCert.Raw}, NotAfter: timestamppb.New(time.Now().Add(30 * 24 * time.Hour))}}, nil
 }
 
@@ -473,5 +478,32 @@ func TestRunNotEnrolled(t *testing.T) {
 	capture(t, "", func() { err = run([]string{"--config", f.cfg}) })
 	if err == nil || !strings.Contains(err.Error(), "not enrolled") {
 		t.Errorf("run = %v", err)
+	}
+}
+
+func TestEnrollRefusesAnInvalidNodeID(t *testing.T) {
+	f := newFixture(t)
+	f.core.nodeID = "\x1b]0;owned\x07not-a-uuid"
+	err := enroll([]string{"--config", f.cfg, "--token-file", f.tokenFile(t, testToken)})
+	if err == nil || !strings.Contains(err.Error(), "invalid node ID") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.state, "node.json")); err == nil {
+		t.Fatal("node.json written for an invalid node ID")
+	}
+}
+
+func TestCleanRemovesTerminalControls(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain text":                   "plain text",
+		"red \x1b[31mtext\x1b[0m":      "red  [31mtext [0m",
+		"title \x1b]0;owned\x07 bell":  "title  ]0;owned  bell",
+		"two\nlines\r":                 "two lines ",
+		"bad \xff utf8":                "bad   utf8",
+		"unicode ok: Привет, 你好, café": "unicode ok: Привет, 你好, café",
+	} {
+		if got := clean(in); got != want {
+			t.Errorf("clean(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
