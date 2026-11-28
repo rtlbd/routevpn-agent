@@ -320,7 +320,7 @@ func TestBuildInfoRejections(t *testing.T) {
 		"disable cookies":     {func(in, s map[string]any) { s["disableCookies"] = true }, "AmneziaWG 3.1 options"},
 		"jc negative":         {func(in, s map[string]any) { s["jc"] = -1 }, "parameter Jc is negative"},
 		"s4 negative":         {func(in, s map[string]any) { s["s4"] = -3 }, "parameter S4 is negative"},
-		"jmin above jmax":     {func(in, s map[string]any) { s["jmin"], s["jmax"] = 100, 50 }, "not accepted by the Core: Jmin must not exceed Jmax"},
+		"jmin above jmax":     {func(in, s map[string]any) { s["jmin"], s["jmax"] = 100, 50 }, "not accepted by the Core: parameter Jmin must not exceed Jmax"},
 		"s1+56 = s2":          {func(in, s map[string]any) { s["s1"], s["s2"] = 20, 76 }, "S1+56 must not equal S2"},
 		"s1 too large":        {func(in, s map[string]any) { s["s1"] = 1553 }, "S1 must be between 0 and 1552"},
 		"s3 too large":        {func(in, s map[string]any) { s["s3"] = 1637 }, "S3 must be between 0 and 1636"},
