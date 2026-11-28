@@ -37,9 +37,9 @@ type View struct {
 	Problems []string
 	// Engines are the usable engines, by ID.
 	Engines map[string]*Info
-	// PanelUptime is the panel process's uptime in seconds (a decrease
-	// means it restarted).
-	PanelUptime uint64
+	// XrayUptime is the Xray process's uptime in seconds. Xray restarts
+	// with the panel service, so a later start time means a restart.
+	XrayUptime  uint64
 	XrayRunning bool
 }
 
@@ -81,7 +81,7 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 	if err != nil {
 		return nil, classify(err)
 	}
-	v := &View{Engines: map[string]*Info{}, PanelUptime: st.AppStats.Uptime, XrayRunning: st.Xray.State == "running"}
+	v := &View{Engines: map[string]*Info{}, XrayUptime: st.AppStats.Uptime, XrayRunning: st.Xray.State == "running"}
 	if st.PanelVersion != xui.SupportedVersion {
 		v.Fatal = fmt.Sprintf("3x-ui %s is not supported: the Agent manages 3x-ui v%s only (its behaviour was verified for that version)",
 			st.PanelVersion, xui.SupportedVersion)

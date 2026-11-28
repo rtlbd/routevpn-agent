@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"time"
 
@@ -64,7 +65,7 @@ type Agent struct {
 	send         chan *agentv1.ConnectRequest // nil while no stream is open
 	activePeers  uint32
 	counterEpoch string
-	lastUptime   uint64
+	xrayStart    int64 // Unix time Xray last started, as last observed
 	xrayUp       bool
 	haveView     bool
 	stopped      bool // the Core refused the certificate
@@ -405,6 +406,31 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 	}
 }
 
+// restartSlack absorbs the rounding of uptimes to whole seconds and the
+// time between the panel computing its status and the Agent reading it.
+const restartSlack = 5
+
+// observeRestart records v and tells whether the panel's data plane
+// restarted since the last view: Xray started later than before (it
+// restarts with the panel service) or came back up. Comparing start times,
+// not uptimes, also catches a restart while the panel was unreachable for
+// longer than Xray's old uptime. (3x-ui's embedded AmneziaWG interfaces
+// are no signal: one runs only while its inbound has an enabled client.)
+// It returns Xray's start time (Unix seconds). a.mu must be held.
+func (a *Agent) observeRestart(v *engine.View) (bool, int64) {
+	start := a.now().Unix() - int64(v.XrayUptime) //nolint:gosec // an uptime is far below 2^63
+	restarted := a.haveView && ((v.XrayRunning && a.xrayUp && start > a.xrayStart+restartSlack) ||
+		(v.XrayRunning && !a.xrayUp))
+	if !v.XrayRunning {
+		start = a.xrayStart
+	}
+	a.haveView, a.xrayUp = true, v.XrayRunning
+	if v.XrayRunning {
+		a.xrayStart = start
+	}
+	return restarted, start
+}
+
 // monitorLoop refreshes the engine view and reports engine restarts.
 func (a *Agent) monitorLoop(ctx context.Context, _ *gateway.Conn) {
 	for sleep(ctx, 30*time.Second) {
@@ -413,10 +439,9 @@ func (a *Agent) monitorLoop(ctx context.Context, _ *gateway.Conn) {
 			continue
 		}
 		a.mu.Lock()
-		restarted := a.haveView && (v.PanelUptime < a.lastUptime || (v.XrayRunning && !a.xrayUp))
-		a.haveView, a.lastUptime, a.xrayUp = true, v.PanelUptime, v.XrayRunning
+		restarted, start := a.observeRestart(v)
 		if restarted || a.counterEpoch == "" {
-			a.counterEpoch = fmt.Sprintf("%d", a.now().Unix()-int64(v.PanelUptime)) //nolint:gosec // uptime is small
+			a.counterEpoch = strconv.FormatInt(start, 10)
 		}
 		epoch := a.counterEpoch
 		a.mu.Unlock()
