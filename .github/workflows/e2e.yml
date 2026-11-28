@@ -60,9 +60,7 @@ jobs:
           path: agent
           persist-credentials: false
       - name: The Core
-        # Until routevpn-core's PR that adds core-source is merged, its branch;
-        # then main.
-        uses: rtlbd/routevpn-core/.github/actions/core-source@claude/routevpn-core-backend-9lct3w
+        uses: rtlbd/routevpn-core/.github/actions/core-source@main
         with:
           path: core
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
