@@ -90,7 +90,7 @@ func listen(t *testing.T) (string, func() int) {
 // A socket of another user gets nothing: not the token, not a byte.
 func TestTokenNeverSentToAnotherUsersSocket(t *testing.T) {
 	addr, received := listen(t)
-	other := uint32(os.Getuid()) + 1 //nolint:gosec // a uid fits in 32 bits
+	other := uint32(os.Getuid()) + 1
 	c, err := New("http://"+addr+"/base", "secret-token", 2*time.Second, WithPanelOwner(other))
 	if err != nil {
 		t.Fatal(err)

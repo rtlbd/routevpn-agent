@@ -115,6 +115,7 @@ func ruleMatch(r map[string]json.RawMessage, tag string, dst netip.Addr) match {
 			return noMatch
 		case maybeMatch:
 			m = maybeMatch
+		case fullMatch:
 		}
 	}
 	for k := range r {

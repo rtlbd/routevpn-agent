@@ -681,4 +681,4 @@ func TestEveryCallSendsToken(t *testing.T) {
 
 // testOwner trusts sockets of the test's own user (the panel is a test
 // server, not root's 3x-ui).
-func testOwner() Option { return WithPanelOwner(uint32(os.Getuid())) } //nolint:gosec // a uid fits in 32 bits
+func testOwner() Option { return WithPanelOwner(uint32(os.Getuid())) }
