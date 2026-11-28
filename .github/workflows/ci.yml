@@ -1,0 +1,88 @@
+# Checks on every pull request and push to main: formatting, vet,
+# staticcheck, golangci-lint, govulncheck, go.mod tidiness, generated code,
+# shellcheck, unit tests with the race detector, and the integration tests
+# against the official 3x-ui v3.10.0 release (downloaded, sha256-checked).
+#
+# Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
+# defaults to ["ubuntu-latest"]. No secrets are used.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # GOTOOLCHAIN stays "auto" so the `toolchain` directive in go.mod is used.
+  GOFLAGS: -mod=readonly
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: make fmt-check
+      - run: make vet
+      - run: make staticcheck
+      - run: make golangci-lint
+      - run: make tidy-check
+      - run: make proto-check
+      - run: make shellcheck
+      - name: systemd unit
+        run: systemd-analyze verify --man=no deploy/routevpn-agent.service 2>&1 | grep -v 'Command /usr/local/bin/routevpn-agent is not executable' | tee /dev/stderr | (! grep .)
+
+  vuln:
+    name: govulncheck
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: make vuln
+
+  test:
+    name: Unit tests (race detector)
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out | tail -n 1
+
+  xui:
+    name: Integration tests (real 3x-ui v3.10.0)
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: make test-xui

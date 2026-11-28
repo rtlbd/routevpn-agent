@@ -30,6 +30,10 @@ test: ## Unit tests with the race detector
 test-xui: ## Integration tests against a real 3x-ui v3.10.0 (needs Docker; docs/testing.md)
 	./test/xui/run.sh
 
+.PHONY: test-e2e
+test-e2e: ## End-to-end test with a running Core stack, 3x-ui and an AmneziaWG client (docs/testing.md)
+	./test/e2e/run.sh
+
 .PHONY: fmt
 fmt: ## Format code
 	gofmt -w cmd internal test
@@ -75,4 +79,4 @@ proto-sync-check: ## Fail if api/proto differs from the Core's copy (CORE_DIR=..
 
 .PHONY: shellcheck
 shellcheck: ## shellcheck the installer and scripts
-	docker run --rm -v "$$PWD:/m:ro" -w /m mirror.gcr.io/koalaman/shellcheck:v0.11.0 deploy/*.sh scripts/*.sh test/xui/*.sh
+	docker run --rm -v "$$PWD:/m:ro" -w /m mirror.gcr.io/koalaman/shellcheck:v0.11.0 deploy/*.sh scripts/*.sh test/xui/*.sh test/e2e/*.sh
