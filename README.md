@@ -36,6 +36,7 @@ The Agent refuses to touch a panel that is not safe and says why
 - [architecture.md](docs/architecture.md) — loops, commands, health
 - [security.md](docs/security.md) — trust, secrets, hardening, residual risks
 - [testing.md](docs/testing.md) — unit, real-3x-ui and end-to-end tests
+- [phase-9-report.md](docs/phase-9-report.md) — what was built and verified, and the limits
 
 ## Development
 
