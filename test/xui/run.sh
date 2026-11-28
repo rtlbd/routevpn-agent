@@ -12,7 +12,8 @@
 #   XUI_TEST_RUN  -run pattern (default: all)
 set -eu
 cd "$(dirname "$0")/../.."
-name=routevpn-agent-xui-test
+# A name of its own: CI runners may run several jobs on one Docker host.
+name=routevpn-agent-xui-test-$(od -An -N4 -tx4 /dev/urandom | tr -d " ")
 work=$(mktemp -d)
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true

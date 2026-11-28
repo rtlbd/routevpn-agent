@@ -37,3 +37,16 @@ checks, with nothing mocked:
 7. an Agent restart keeps its state;
 8. disconnecting removes the client and the tunnel stops passing traffic;
 9. the Agent's log holds no token or key and no error.
+
+## CI
+
+`.github/workflows/ci.yml` runs the static checks, the unit tests, govulncheck
+and `make test-xui` on every pull request and push to `main`. Like
+routevpn-core, the jobs run on self-hosted runners labelled `docker-runner`
+by default (`runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}`);
+set the repository variable `RUNS_ON` (a JSON array) to use other runners.
+Runners need Docker, make, bash, curl, tar and sha256sum; Go is installed by
+`actions/setup-go`. The systemd unit check needs `systemd-analyze` and is
+skipped with a warning without it. Releases (`release.yml`) run on a fresh
+GitHub-hosted VM (`RELEASE_RUNS_ON`, default `["ubuntu-latest"]`), never on
+runners that also run pull-request jobs.
