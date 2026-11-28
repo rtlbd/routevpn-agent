@@ -28,12 +28,15 @@ type Metrics struct {
 type Sampler struct {
 	root string // "/proc" (tests use a fixture directory)
 
-	mu       sync.Mutex
-	prevAt   time.Time
-	prevBusy uint64
-	prevAll  uint64
-	prevRx   uint64
-	prevTx   uint64
+	mu sync.Mutex
+	// cpuOK and netOK say whether the previous reading of each succeeded;
+	// a failed reading is not a baseline for the next rate.
+	cpuOK, netOK bool
+	prevAt       time.Time
+	prevBusy     uint64
+	prevAll      uint64
+	prevRx       uint64
+	prevTx       uint64
 }
 
 // New returns a sampler of /proc.
@@ -51,18 +54,20 @@ func (s *Sampler) Sample(now time.Time) (Metrics, error) {
 	defer s.mu.Unlock()
 	var m Metrics
 	var errs []error
-	busy, all, err := s.cpu()
-	if err != nil {
-		errs = append(errs, err)
+	busy, all, cpuErr := s.cpu()
+	if cpuErr != nil {
+		errs = append(errs, cpuErr)
 	}
-	rx, tx, err := s.net()
-	if err != nil {
-		errs = append(errs, err)
+	rx, tx, netErr := s.net()
+	if netErr != nil {
+		errs = append(errs, netErr)
 	}
-	if !s.prevAt.IsZero() {
+	if s.cpuOK && cpuErr == nil {
 		if dAll := all - s.prevAll; all > s.prevAll && busy >= s.prevBusy {
 			m.CPUPercent = float64(busy-s.prevBusy) / float64(dAll) * 100
 		}
+	}
+	if s.netOK && netErr == nil {
 		if secs := now.Sub(s.prevAt).Seconds(); secs > 0 {
 			if rx >= s.prevRx {
 				m.RxBytesPerSecond = uint64(float64(rx-s.prevRx) / secs)
@@ -72,7 +77,9 @@ func (s *Sampler) Sample(now time.Time) (Metrics, error) {
 			}
 		}
 	}
+	s.cpuOK, s.netOK = cpuErr == nil, netErr == nil
 	s.prevAt, s.prevBusy, s.prevAll, s.prevRx, s.prevTx = now, busy, all, rx, tx
+	var err error
 	if m.MemoryTotalBytes, m.MemoryUsedBytes, err = s.mem(); err != nil {
 		errs = append(errs, err)
 	}

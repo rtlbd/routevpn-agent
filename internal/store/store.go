@@ -12,6 +12,7 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+	berrors "go.etcd.io/bbolt/errors"
 )
 
 var (
@@ -57,7 +58,7 @@ type Store struct{ db *bolt.DB }
 // fails after timeout.
 func Open(path string, timeout time.Duration) (*Store, error) {
 	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
-	if errors.Is(err, bolt.ErrTimeout) {
+	if errors.Is(err, berrors.ErrTimeout) {
 		return nil, fmt.Errorf("store %s: locked by another process (is another routevpn-agent running?)", path)
 	}
 	if err != nil {
@@ -301,8 +302,11 @@ func (s *Store) UnreportUsage(peerIDs []string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		for _, id := range peerIDs {
 			u, err := get[Usage](tx, bucketUsage, id)
-			if err != nil || u == nil {
+			if err != nil {
 				return err
+			}
+			if u == nil {
+				continue // never observed: nothing to resend
 			}
 			u.Reported = false
 			if err := put(tx, bucketUsage, id, u); err != nil {

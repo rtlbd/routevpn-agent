@@ -149,6 +149,9 @@ func FromValues(v map[string]string) (*Config, error) {
 		if err != nil {
 			// A bare host gets the default gateway port.
 			host, port = c.CoreAddr, "9443"
+			if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
+				host = host[1 : len(host)-1] // "[2001:db8::1]"
+			}
 			c.CoreAddr = net.JoinHostPort(host, port)
 		}
 		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 || host == "" {
