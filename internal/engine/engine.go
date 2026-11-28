@@ -113,8 +113,9 @@ func ParsePeer(id string, key []byte, ips []string, gen uint64, engineID string)
 		if err != nil {
 			return Peer{}, invalid("allowed_ips[%d] %q is not a prefix", i, s)
 		}
-		pf = netip.PrefixFrom(pf.Addr().Unmap(), pf.Bits())
 		switch {
+		case pf.Addr().Is4In6() || pf.Addr().Zone() != "":
+			return Peer{}, invalid("allowed_ips[%d] %q must be a plain IPv4 or IPv6 address", i, s)
 		case i == 0 && (!pf.Addr().Is4() || pf.Bits() != 32):
 			return Peer{}, invalid("allowed_ips[0] must be an IPv4 /32, got %s", s)
 		case i == 1 && (!pf.Addr().Is6() || pf.Bits() != 128):

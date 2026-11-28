@@ -113,7 +113,7 @@ func CheckParams(in map[string]string) (map[string]string, error) {
 		out[k] = strconv.FormatUint(n, 10)
 	}
 	if ints["Jmin"] > ints["Jmax"] {
-		return nil, errors.New("Jmin must not exceed Jmax")
+		return nil, errors.New("parameter Jmin must not exceed Jmax")
 	}
 	if ints["S1"]+56 == ints["S2"] {
 		return nil, errors.New("S1+56 must not equal S2")
@@ -136,7 +136,7 @@ func CheckParams(in map[string]string) (map[string]string, error) {
 	for i := range hs {
 		for j := i + 1; j < len(hs); j++ {
 			if hs[i].lo <= hs[j].hi && hs[j].lo <= hs[i].hi {
-				return nil, fmt.Errorf("H%d and H%d overlap", i+1, j+1)
+				return nil, fmt.Errorf("parameters H%d and H%d overlap", i+1, j+1)
 			}
 		}
 	}

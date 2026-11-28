@@ -262,17 +262,30 @@ type Current struct {
 // Clients reads the panel's clients: the managed ones by peer ID, and the
 // owner (email) of every public key, managed or not.
 func (x *XUI) Clients(ctx context.Context) (managed map[string]*Current, keyOwner map[string]string, err error) {
+	managed, owners, err := x.clients(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyOwner = make(map[string]string, len(owners))
+	for k, emails := range owners {
+		keyOwner[k] = emails[0]
+	}
+	return managed, keyOwner, nil
+}
+
+// clients is Clients with every owner of each public key, in panel order:
+// a key can be held by more than one client, and the key check must see
+// all of them.
+func (x *XUI) clients(ctx context.Context) (managed map[string]*Current, keyOwners map[string][]string, err error) {
 	list, err := x.c.Clients(ctx)
 	if err != nil {
 		return nil, nil, classify(err)
 	}
 	managed = map[string]*Current{}
-	keyOwner = map[string]string{}
+	keyOwners = map[string][]string{}
 	for _, c := range list {
 		if c.PublicKey != "" {
-			if _, dup := keyOwner[c.PublicKey]; !dup {
-				keyOwner[c.PublicKey] = c.Email
-			}
+			keyOwners[c.PublicKey] = append(keyOwners[c.PublicKey], c.Email)
 		}
 		id := PeerIDFromEmail(c.Email)
 		if id == "" {
@@ -286,7 +299,7 @@ func (x *XUI) Clients(ctx context.Context) (managed map[string]*Current, keyOwne
 		}
 		managed[id] = cur
 	}
-	return managed, keyOwner, nil
+	return managed, keyOwners, nil
 }
 
 func spec(p Peer) xui.ClientSpec {
@@ -303,17 +316,19 @@ func matches(c *Current, p Peer, e *Info) bool {
 		c.IPsOK && SameIPs(c.IPs, p.AllowedIPs) && c.Enable && c.Unlimited
 }
 
-func (x *XUI) checkKey(p Peer, keyOwner map[string]string, freed map[string]bool) error {
-	owner, ok := keyOwner[KeyString(p.PublicKey)]
-	if !ok || owner == Email(p.ID) || freed[owner] {
-		return nil
+func (x *XUI) checkKey(p Peer, keyOwners map[string][]string, freed map[string]bool) error {
+	for _, owner := range keyOwners[KeyString(p.PublicKey)] {
+		if owner == Email(p.ID) || freed[owner] {
+			continue
+		}
+		// 3x-ui does not detect duplicate keys: it merges the two clients into
+		// one device peer (ADR-0006).
+		if PeerIDFromEmail(owner) != "" {
+			return invalid("public key is already used by RouteVPN peer %s on this node", PeerIDFromEmail(owner))
+		}
+		return invalid("public key is already used by a 3x-ui client not managed by RouteVPN")
 	}
-	// 3x-ui does not detect duplicate keys: it merges the two clients into
-	// one device peer (ADR-0006).
-	if PeerIDFromEmail(owner) != "" {
-		return invalid("public key is already used by RouteVPN peer %s on this node", PeerIDFromEmail(owner))
-	}
-	return invalid("public key is already used by a 3x-ui client not managed by RouteVPN")
+	return nil
 }
 
 // verify reads a client back and compares what the engine holds.
@@ -348,11 +363,11 @@ func (x *XUI) Ensure(ctx context.Context, v *View, p Peer) (created bool, err er
 	if err := CheckPlacement(p, e); err != nil {
 		return false, err
 	}
-	managed, keyOwner, err := x.Clients(ctx)
+	managed, keyOwners, err := x.clients(ctx)
 	if err != nil {
 		return false, err
 	}
-	if err := x.checkKey(p, keyOwner, nil); err != nil {
+	if err := x.checkKey(p, keyOwners, nil); err != nil {
 		return false, err
 	}
 	sp := spec(p)
@@ -423,7 +438,7 @@ const bulkChunk = 500
 // created, changed ones updated, extras removed. Clients without the
 // managed prefix are never touched.
 func (x *XUI) Reconcile(ctx context.Context, v *View, desired []Peer) (*Outcome, error) {
-	managed, keyOwner, err := x.Clients(ctx)
+	managed, keyOwners, err := x.clients(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +482,7 @@ func (x *XUI) Reconcile(ctx context.Context, v *View, desired []Peer) (*Outcome,
 			out.Failed[p.ID] = invalid("public key is also used by desired peer %s", other)
 			continue
 		}
-		if err := x.checkKey(p, keyOwner, freed); err != nil {
+		if err := x.checkKey(p, keyOwners, freed); err != nil {
 			out.Failed[p.ID] = err
 			continue
 		}
