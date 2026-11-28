@@ -32,13 +32,22 @@ Core.
 
 Prepare 3x-ui once (in the panel or with `x-ui`):
 
-- change the default admin credentials;
+- change the default admin credentials (the installer refuses `admin/admin`);
 - create the AmneziaWG inbound (one subnet per inbound; IPv6 optional);
 - bind the panel to loopback and turn the public subscription server off,
   or let the installer do it with `--secure-panel` (below).
 
-Then download a release (all files of one version into one directory) and run
-the installer as root:
+Then download a release (all files of one version into one directory),
+check that it was built by this repository's release workflow, and run the
+installer as root:
+
+```sh
+gh attestation verify SHA256SUMS --repo rtlbd/routevpn-agent
+gh attestation verify install.sh --repo rtlbd/routevpn-agent
+```
+
+(`install.sh` checks the binary and the unit against `SHA256SUMS` itself;
+these two checks make `SHA256SUMS` and the installer trustworthy.)
 
 ```sh
 sudo ./install.sh --core core.example.com:9443 --ca-file root.crt --secure-panel
@@ -47,11 +56,11 @@ sudo ./install.sh --core core.example.com:9443 --ca-file root.crt --secure-panel
 It asks for the enrolment token (hidden input). For automation pass
 `--token-file FILE` instead; the token is never accepted on the command line.
 
-What it does, in order (it stops at the first problem and changes nothing
-after it):
+What it does, in order (it stops at the first problem; the binary and the
+service are replaced only at the end, after everything else succeeded):
 
-1. checks the binary and the unit against `SHA256SUMS` and installs
-   `/usr/local/bin/routevpn-agent`;
+1. copies the binary and the unit into a directory only root can write and
+   checks the copies against `SHA256SUMS`;
 2. creates the `routevpn-agent` system user, `/etc/routevpn-agent` (0750)
    and `/var/lib/routevpn-agent` (0700);
 3. finds 3x-ui, checks it is v3.10.0, detects the panel port and base path,
@@ -63,7 +72,15 @@ after it):
 6. runs `routevpn-agent check` — every `FAIL` line says what to fix;
 7. enrols the node (a new key is generated on the node; only a certificate
    request leaves it);
-8. installs `routevpn-agent.service` and starts it.
+8. installs `/usr/local/bin/routevpn-agent` and `routevpn-agent.service`
+   and starts it.
+
+### A panel with HTTPS or a domain
+
+If the 3x-ui panel has a certificate (or a domain set in its settings), pass
+the domain: `--panel-server-name panel.example.com`. The Agent still connects
+to 127.0.0.1, but sends that name and checks the certificate against it
+(public CAs; `--panel-ca-file FILE` for a private one).
 
 Check it:
 
@@ -86,9 +103,11 @@ alone.
 
 ## Upgrading
 
-Run the new release's `install.sh` the same way (no token needed). It keeps
-the configuration, the panel token and the node's identity, and restarts the
-service. `--reconfigure` rewrites `agent.conf` from the options given.
+Run the new release's `install.sh` from its directory (no options and no
+token needed). It keeps the configuration, the panel token and the node's
+identity, and restarts the service. To change the configuration, pass the
+options with `--reconfigure` (options that would otherwise be ignored are
+refused).
 
 ## Uninstalling
 

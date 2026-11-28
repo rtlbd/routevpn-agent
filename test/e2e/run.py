@@ -52,6 +52,7 @@ NODE, AGENT, CLIENT, SINK = "rv-e2e-node", "rv-e2e-agent", "rv-e2e-client", "rv-
 NODE_IP, CLIENT_IP, SINK_IP = "10.250.0.10", "10.250.0.20", "10.250.0.30"
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
+AGENT_UID = 64917  # the Agent's user in the test: unused on the host
 
 results = []
 
@@ -280,11 +281,16 @@ def main():
 
     step("Agent: check, enrol, run")
     cfgdir = os.path.join(WORK, "agent")
-    os.makedirs(os.path.join(cfgdir, "state"), exist_ok=True)
-    os.chmod(os.path.join(cfgdir, "state"), 0o700)
-    shutil.copy(os.path.join(CORE_DIR, "secrets/pki/root/root.crt"), os.path.join(cfgdir, "core-ca.pem"))
-    shutil.copy(os.path.join(WORK, f"{NODE}.token"), os.path.join(cfgdir, "xui-token"))
-    os.chmod(os.path.join(cfgdir, "xui-token"), 0o600)
+    # Secrets stay readable by the Agent's user only (a dedicated, unused
+    # uid, not a shared one like nobody).
+    old = os.umask(0o077)
+    try:
+        os.makedirs(os.path.join(cfgdir, "state"), exist_ok=True)
+        os.chmod(cfgdir, 0o700)
+        shutil.copy(os.path.join(CORE_DIR, "secrets/pki/root/root.crt"), os.path.join(cfgdir, "core-ca.pem"))
+        shutil.copy(os.path.join(WORK, f"{NODE}.token"), os.path.join(cfgdir, "xui-token"))
+    finally:
+        os.umask(old)
     with open(os.path.join(cfgdir, "agent.conf"), "w") as f:
         f.write("CORE_ADDR=nodegw:9443\nCORE_CA_FILE=/etc/routevpn-agent/core-ca.pem\n"
                 f"XUI_URL={PANEL}\nXUI_TOKEN_FILE=/etc/routevpn-agent/xui-token\nSTATE_DIR=/etc/routevpn-agent/state\n"
@@ -296,8 +302,8 @@ def main():
     # The Agent runs unprivileged, as under systemd (User=routevpn-agent).
     for root, dirs, files in os.walk(cfgdir):
         for x in [root] + [os.path.join(root, y) for y in files]:
-            os.chown(x, 65534, 65534)
-    run = ["docker", "run", "--rm", "-u", "65534:65534", "--network", f"container:{NODE}", "--cap-drop", "ALL", "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro",
+            os.chown(x, AGENT_UID, AGENT_UID)
+    run = ["docker", "run", "--rm", "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL", "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro",
            "-v", f"{cfgdir}:/etc/routevpn-agent", "debian:13-slim", "/usr/local/bin/routevpn-agent"]
     out = subprocess.run(run + ["check", "--config", "/etc/routevpn-agent/agent.conf"], capture_output=True, text=True).stdout
     print(out)
@@ -310,7 +316,7 @@ def main():
     again = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/dev/null"], capture_output=True, text=True)
     check(again.returncode != 0 and "already enrolled" in again.stderr, "a second enrolment is refused without --force")
     sh("docker", "rm", "-f", AGENT, check_rc=False)
-    sh("docker", "run", "-d", "--name", AGENT, "-u", "65534:65534", "--network", f"container:{NODE}", "--cap-drop", "ALL",
+    sh("docker", "run", "-d", "--name", AGENT, "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL",
        "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro", "-v", f"{cfgdir}:/etc/routevpn-agent", "debian:13-slim",
        "/usr/local/bin/routevpn-agent", "run", "--config", "/etc/routevpn-agent/agent.conf")
 

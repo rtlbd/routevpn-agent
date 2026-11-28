@@ -11,6 +11,8 @@ so a typo cannot be silently ignored. Every command takes
 | `CORE_SERVER_NAME` | host of `CORE_ADDR` | The name the gateway's certificate must carry. |
 | `CORE_CA_FILE` | `/etc/routevpn-agent/core-ca.pem` | The Core's root CA. Only it is trusted for the gateway. |
 | `XUI_URL` | required | The 3x-ui panel with its base path, e.g. `http://127.0.0.1:2053/abcd`. Must be a loopback address. |
+| `XUI_SERVER_NAME` | (empty) | The panel's domain, for a panel with HTTPS or a domain set in 3x-ui: sent as the Host header and checked against its certificate. The connection still goes to `XUI_URL`'s loopback address. |
+| `XUI_CA_FILE` | system roots | The CA of an HTTPS panel's certificate, if it is not from a public CA. |
 | `XUI_TOKEN_FILE` | `/etc/routevpn-agent/xui-token` | The 3x-ui API token (admin scope). Refused if group- or world-readable. |
 | `ENGINES` | (empty) | `id=port,...`: which AmneziaWG inbounds are engines. Empty: the only AmneziaWG inbound is engine `default`. IDs: `^[a-z0-9][a-z0-9_-]{0,31}$`. |
 | `STATE_DIR` | `/var/lib/routevpn-agent` | The node identity (`identity.pem`, `node.json`) and the local state (`agent.db`). Absolute path. |
