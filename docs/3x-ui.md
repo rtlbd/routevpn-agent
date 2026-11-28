@@ -14,6 +14,8 @@ refused until it has been verified the same way.
 | panel listens on a non-loopback address (`webListen` empty = all interfaces) | the API holds admin power | `x-ui setting -listenIP 127.0.0.1` (or `install.sh --secure-panel`) |
 | subscription server enabled on a non-loopback address | it publishes client configurations, which RouteVPN delivers itself | Panel Settings → Subscription off (or `--secure-panel`); it is **on, on all interfaces, by default** |
 | LDAP sync with auto-delete | it may delete RouteVPN's clients | turn auto-delete off |
+| Xray routing that could deliver tunnel traffic to 127.0.0.1 or ::1 | VPN clients would reach the panel and Xray's API | keep the default rule sending `geoip:private` to the blackhole outbound (or the direct outbound's `finalRules` block) before any rule that could match |
+| the panel's socket is not owned by root | another program holds the port; the token is not sent | find it (`ss -ltnp`) and restart 3x-ui |
 | `XUI_URL` not on loopback | — | the Agent's configuration check |
 
 ## Engines
@@ -51,6 +53,14 @@ Core's rules, or its subnets overlap another engine's.
   the tunnel traffic onwards. An AmneziaWG interface runs only while its
   inbound has at least one enabled client, so "not running" is normal on an
   idle node and is not used as a health signal.
+- AmneziaWG traffic enters Xray through a SOCKS inbound tagged like the
+  AmneziaWG inbound, so the Xray template's routing rules apply to it. The
+  default template blocks private destinations twice: a routing rule to the
+  blackhole outbound and the direct outbound's `finalRules`.
+- With a domain set (`webDomain`), 3x-ui answers an empty 403 to any other
+  Host header; with a certificate it serves HTTPS for that domain. The
+  Agent then sends `XUI_SERVER_NAME` as the Host and TLS name while it
+  connects to 127.0.0.1.
 - `appStats.uptime` in `/panel/api/server/status` is **Xray's** uptime. Xray
   restarts with the panel service, so a later Xray start time means a
   restart: the Agent then sends `EngineRestarted` and the Core reconciles.

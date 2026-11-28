@@ -41,6 +41,17 @@ out: to the Core's node gateway and to the panel on loopback.
 | renew | at the Core's `renew_after` | new key and certificate, swapped in without a restart |
 | housekeeping | 1 h | prunes tombstones older than 30 days |
 
+The capabilities are always `peers.v1` and `engines.v1`, whatever the
+panel's state: the Core drops non-default engines' peers from a
+reconciliation for an Agent without `engines.v1`.
+
+Usage readings are taken under the same lock as commands (a reading from
+before a client was re-created can never land in the new usage epoch), and
+usage is reported before any command that may remove or re-create a client.
+Command deadlines are compared with the Core's clock (the offset from each
+heartbeat's `server_time`). After a certificate renewal the Agent reconnects,
+so the new certificate is the one presented.
+
 Health: **DOWN** when the panel is unreachable or refused (see
 [3x-ui.md](3x-ui.md)) or no engine is usable; **DEGRADED** when Xray is not
 running; otherwise **OK**. Engines that are left out while another works
