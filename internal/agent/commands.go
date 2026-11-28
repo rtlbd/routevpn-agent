@@ -115,9 +115,17 @@ func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now
 		return &agentv1.CommandResult{CommandId: id, Status: agentv1.CommandStatus_COMMAND_STATUS_UNAVAILABLE,
 			Message: "the command's deadline passed before the Agent could apply it"}
 	}
+	// A malformed command is a permanent failure whatever the panel's
+	// state, so it is checked before the panel is read.
+	if err := precheck(cmd); err != nil {
+		return failure(id, err)
+	}
 	view, err := p.eng.Inspect(ctx)
 	if err != nil {
 		return failure(id, err)
+	}
+	if view == nil {
+		return failure(id, fmt.Errorf("%w: no panel view", engine.ErrUnavailable))
 	}
 	if view.Fatal != "" {
 		return failure(id, fmt.Errorf("%w: %s", engine.ErrPrecondition, view.Fatal))
@@ -131,6 +139,27 @@ func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now
 		return p.reconcile(ctx, id, view, c.Reconcile)
 	}
 	return &agentv1.CommandResult{CommandId: id, Status: agentv1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, Message: "unknown command"}
+}
+
+// precheck validates what a command says without reading the panel.
+func precheck(cmd *agentv1.ConnectResponse) error {
+	switch c := cmd.GetCommand().(type) {
+	case *agentv1.ConnectResponse_EnsurePeer:
+		pp := c.EnsurePeer.GetPeer()
+		if pp == nil {
+			return fmt.Errorf("%w: EnsurePeer without a peer", engine.ErrInvalid)
+		}
+		_, err := engine.ParsePeer(pp.GetPeerId(), pp.GetPublicKey(), pp.GetAllowedIps(), pp.GetGeneration(), pp.GetEngineId())
+		return err
+	case *agentv1.ConnectResponse_RevokePeer:
+		if !engine.ValidPeerID(c.RevokePeer.GetPeerId()) {
+			return fmt.Errorf("%w: peer_id %q is not a canonical UUID", engine.ErrInvalid, c.RevokePeer.GetPeerId())
+		}
+		if c.RevokePeer.GetGeneration() == 0 {
+			return fmt.Errorf("%w: generation must be at least 1", engine.ErrInvalid)
+		}
+	}
+	return nil
 }
 
 func (p *processor) ensure(ctx context.Context, id string, view *engine.View, pp *agentv1.Peer, now time.Time) *agentv1.CommandResult {

@@ -162,6 +162,22 @@ func (a *Agent) currentView() (*engine.View, error) {
 	return a.view, a.viewErr
 }
 
+// resendUsage marks every applied peer's usage as unreported, so the next
+// usage round sends it.
+func (a *Agent) resendUsage() {
+	applied, err := a.o.Store.AllApplied()
+	if err == nil {
+		ids := make([]string, 0, len(applied))
+		for id := range applied {
+			ids = append(ids, id)
+		}
+		err = a.o.Store.UnreportUsage(ids)
+	}
+	if err != nil {
+		a.log.Warn("usage bookkeeping failed", slog.String("error", err.Error()))
+	}
+}
+
 // trySend queues an event on the open stream; false when there is none or
 // it is full.
 func (a *Agent) trySend(ctx context.Context, msg *agentv1.ConnectRequest) bool {
@@ -241,6 +257,8 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 	switch {
 	case err != nil:
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, "3x-ui unreachable: "+err.Error()
+	case v == nil:
+		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, "3x-ui not read yet"
 	case v.Fatal != "":
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, v.Fatal
 	case len(v.Engines) == 0:
@@ -253,7 +271,7 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_OK, firstLine(v.Problems)
 	}
 	req.EngineMessage = truncate(printable(req.EngineMessage), 200)
-	if err == nil && v.Fatal == "" && len(v.Engines) > 0 {
+	if err == nil && v != nil && v.Fatal == "" && len(v.Engines) > 0 {
 		if needsEngines(v) {
 			for _, e := range v.EngineList() {
 				req.Engines = append(req.Engines, engineInfo(e, true))
@@ -398,6 +416,10 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 	a.send = send
 	a.mu.Unlock()
 	a.log.Info("command stream open")
+	// Usage queued on a previous stream may never have left the node: send
+	// every peer's current counters again. The Core counts a repeated
+	// reading as a zero delta, so nothing is counted twice.
+	a.resendUsage()
 	defer func() {
 		a.mu.Lock()
 		if a.send == send {
