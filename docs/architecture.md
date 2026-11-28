@@ -17,7 +17,7 @@ out: to the Core's node gateway and to the panel on loopback.
 
 | Package | Does |
 |---|---|
-| `cmd/routevpn-agent` | `enroll`, `check`, `run`, `status`, `version` |
+| `cmd/routevpn-agent` | `enroll`, `check`, `secure-panel`, `run`, `status`, `version` |
 | `internal/config` | the `agent.conf` file |
 | `internal/identity` | the node key (ECDSA P-256), CSR, certificate, TLS 1.3 config pinned to the Core's CA |
 | `internal/gateway` | the gRPC client of the node gateway |
