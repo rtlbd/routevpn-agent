@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -177,6 +178,48 @@ type Settings struct {
 func (c *Client) Settings(ctx context.Context) (*Settings, error) {
 	var s Settings
 	return &s, c.do(ctx, http.MethodPost, "/panel/api/setting/all", nil, nil, &s)
+}
+
+// IsLoopbackHost tells whether a listen address is loopback only (an empty
+// address means all interfaces).
+func IsLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	a, err := netip.ParseAddr(host)
+	return err == nil && a.IsLoopback()
+}
+
+// Secure binds the panel to 127.0.0.1 and turns a subscription server that
+// listens beyond loopback off, changing no other setting (the others are
+// sent back exactly as read). It returns what it changed; 3x-ui applies
+// the change when it restarts.
+func (c *Client) Secure(ctx context.Context) ([]string, error) {
+	var all map[string]json.RawMessage
+	if err := c.do(ctx, http.MethodPost, "/panel/api/setting/all", nil, nil, &all); err != nil {
+		return nil, err
+	}
+	var cur Settings
+	raw, err := json.Marshal(all)
+	if err == nil {
+		err = json.Unmarshal(raw, &cur)
+	}
+	if err != nil || all["webListen"] == nil || all["subEnable"] == nil {
+		return nil, fmt.Errorf("%w: unexpected settings from 3x-ui", ErrUnavailable)
+	}
+	var changed []string
+	if !IsLoopbackHost(cur.WebListen) {
+		all["webListen"] = json.RawMessage(`"127.0.0.1"`)
+		changed = append(changed, "the panel now listens on 127.0.0.1 only")
+	}
+	if cur.SubEnable && !IsLoopbackHost(cur.SubListen) {
+		all["subEnable"] = json.RawMessage(`false`)
+		changed = append(changed, "the subscription server is off")
+	}
+	if len(changed) == 0 {
+		return nil, nil
+	}
+	return changed, c.do(ctx, http.MethodPost, "/panel/api/setting/update", all, nil, nil)
 }
 
 // Inbound is one inbound as listed by the panel.

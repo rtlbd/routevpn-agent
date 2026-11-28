@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/term"
+
 	agentv1 "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1"
 	"github.com/rtlbd/routevpn-agent/internal/agent"
 	"github.com/rtlbd/routevpn-agent/internal/config"
@@ -53,6 +55,8 @@ func main() {
 		err = enroll(args)
 	case "check":
 		err = check(args)
+	case "secure-panel":
+		err = securePanel(args)
 	case "run":
 		err = run(args)
 	case "status":
@@ -78,6 +82,9 @@ func usage(w io.Writer) {
   enroll   enrol this node with a one-time token from the Core
            (--token-file FILE, or the token on standard input)
   check    check the configuration, 3x-ui and the connection to the Core
+  secure-panel
+           bind the 3x-ui panel to 127.0.0.1 and turn a public
+           subscription server off (restart 3x-ui afterwards)
   run      run the Agent (systemd runs this)
   status   show the node's identity and engines
   version  print the version
@@ -113,8 +120,12 @@ func readToken(file string) (string, error) {
 	var err error
 	if file != "" {
 		raw, err = os.ReadFile(file)
+	} else if fd := int(os.Stdin.Fd()); term.IsTerminal(fd) { //nolint:gosec // a file descriptor fits an int
+		// Typed by a person: do not echo it.
+		fmt.Fprint(os.Stderr, "Enrolment token (input hidden): ")
+		raw, err = term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
 	} else {
-		fmt.Fprint(os.Stderr, "Enrolment token: ")
 		raw, err = bufio.NewReader(os.Stdin).ReadBytes('\n')
 		if errors.Is(err, io.EOF) {
 			err = nil
@@ -128,6 +139,39 @@ func readToken(file string) (string, error) {
 		return "", errors.New("that is not an enrolment token (they start with rvn_enrol_)")
 	}
 	return t, nil
+}
+
+// securePanel changes the two panel settings the Agent refuses (a panel
+// or subscription server reachable from the network) and nothing else.
+func securePanel(args []string) error {
+	fs, path := flags("secure-panel", args)
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	c, err := panelClient(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*cfg.XUITimeout)
+	defer cancel()
+	changed, err := c.Secure(ctx)
+	if err != nil {
+		return fmt.Errorf("3x-ui: %w", err)
+	}
+	if len(changed) == 0 {
+		fmt.Println("The 3x-ui panel settings are already safe.")
+		return nil
+	}
+	for _, s := range changed {
+		fmt.Println("Changed:", s)
+	}
+	fmt.Println("Restart 3x-ui to apply: systemctl restart x-ui")
+	return nil
 }
 
 func enroll(args []string) error {

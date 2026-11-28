@@ -132,7 +132,7 @@ func TestInspectFatal(t *testing.T) {
 		"newer version":       {"3.10.1", nil, "not supported"},
 		"v-prefixed version":  {"v3.10.0", nil, "not supported"},
 		"empty version":       {"<empty>", nil, "not supported"},
-		"web on all":          {"", map[string]any{"webListen": ""}, "listens on \"\""},
+		"web on all":          {"", map[string]any{"webListen": ""}, "listens on all interfaces"},
 		"web on 0.0.0.0":      {"", map[string]any{"webListen": "0.0.0.0"}, "listens on \"0.0.0.0\""},
 		"web on ::":           {"", map[string]any{"webListen": "::"}, "bind it to loopback"},
 		"web on LAN":          {"", map[string]any{"webListen": "192.168.1.10"}, "bind it to loopback"},

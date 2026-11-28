@@ -66,13 +66,7 @@ func classify(err error) error {
 	return err
 }
 
-func isLoopback(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	a, err := netip.ParseAddr(host)
-	return err == nil && a.IsLoopback()
-}
+func isLoopback(host string) bool { return xui.IsLoopbackHost(host) }
 
 // Inspect reads the panel's status, settings and inbounds. An error means
 // the panel could not be read at all.
@@ -93,7 +87,11 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 	}
 	switch {
 	case !isLoopback(set.WebListen):
-		v.Fatal = fmt.Sprintf("the 3x-ui panel listens on %q; bind it to loopback: x-ui setting -listenIP 127.0.0.1", set.WebListen)
+		where := fmt.Sprintf("%q", set.WebListen)
+		if set.WebListen == "" {
+			where = "all interfaces"
+		}
+		v.Fatal = "the 3x-ui panel listens on " + where + "; bind it to loopback: x-ui setting -listenIP 127.0.0.1"
 	case set.SubEnable && !isLoopback(set.SubListen):
 		v.Fatal = "the 3x-ui subscription server is enabled on all interfaces; disable it (Panel Settings → Subscription) or set its listen IP to 127.0.0.1"
 	case set.LDAPEnable && set.LDAPAutoDelete:

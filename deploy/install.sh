@@ -24,6 +24,9 @@
 #   --engines LIST        engines when 3x-ui has several AmneziaWG inbounds,
 #                         e.g. default=51820,alt=51821
 #   --panel-url URL       the panel's loopback URL, if it cannot be detected
+#   --secure-panel        bind the 3x-ui panel to 127.0.0.1 and turn a public
+#                         subscription server off (3x-ui's defaults), then
+#                         restart 3x-ui; nothing else in 3x-ui is changed
 #   --reconfigure         rewrite agent.conf even if it exists
 #   --uninstall           stop and remove the service and the binary (keeps
 #                         /etc/routevpn-agent and /var/lib/routevpn-agent)
@@ -38,7 +41,7 @@ USER_NAME=routevpn-agent
 say() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
-core='' ca_file='' server_name='' token_file='' engines='' panel_url='' reconfigure=0 uninstall=0
+core='' ca_file='' server_name='' token_file='' engines='' panel_url='' reconfigure=0 uninstall=0 secure=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --core) core=${2:?}; shift 2 ;;
@@ -48,9 +51,10 @@ while [ $# -gt 0 ]; do
     --engines) engines=${2:?}; shift 2 ;;
     --panel-url) panel_url=${2:?}; shift 2 ;;
     --reconfigure) reconfigure=1; shift ;;
+    --secure-panel) secure=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     --token|--token=*) die "the enrolment token is never taken on the command line; use --token-file or answer the prompt" ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^set -eu$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
@@ -148,7 +152,19 @@ if [ ! -f "$ETC/agent.conf" ] || [ "$reconfigure" -eq 1 ]; then
   say "Wrote $ETC/agent.conf"
 fi
 
-# 5. Check before enrolling: the panel must be safe to manage.
+# 5. Optionally make the panel safe, then check before enrolling: the panel
+# must be safe to manage.
+if [ "$secure" -eq 1 ]; then
+  out=$(as_agent "$BIN" secure-panel --config "$ETC/agent.conf") || die "could not change the 3x-ui settings"
+  printf '%s\n' "$out" | grep -v '^Restart 3x-ui'
+  if printf '%s\n' "$out" | grep -q '^Changed:'; then
+    systemctl restart x-ui
+    i=0
+    until as_agent "$BIN" check --config "$ETC/agent.conf" >/dev/null 2>&1 || [ "$i" -ge 30 ]; do
+      sleep 1; i=$((i + 1))
+    done
+  fi
+fi
 if ! as_agent "$BIN" check --config "$ETC/agent.conf"; then
   die "fix the FAIL lines above, then run this script again"
 fi

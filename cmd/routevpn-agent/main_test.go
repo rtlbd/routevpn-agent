@@ -326,8 +326,9 @@ func TestEnrollFromStdin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("enroll: %v (%s)", err, out)
 	}
-	if !strings.Contains(out, "Enrolment token: ") {
-		t.Errorf("no prompt: %q", out)
+	// Piped (not a terminal): no prompt, and the token is never echoed.
+	if strings.Contains(out, "Enrolment token") || strings.Contains(out, testToken) {
+		t.Errorf("prompt or token in the output: %q", out)
 	}
 	f.checkEnrolled(t)
 
