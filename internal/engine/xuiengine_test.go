@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -239,7 +240,7 @@ func TestInspectErrors(t *testing.T) {
 		})
 	}
 	t.Run("panel down", func(t *testing.T) {
-		c, err := xui.New("http://127.0.0.1:1", "t", time.Second)
+		c, err := xui.New("http://127.0.0.1:1", "t", time.Second, xui.WithPanelOwner(uint32(os.Getuid())))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,7 +250,7 @@ func TestInspectErrors(t *testing.T) {
 	})
 	t.Run("wrong token", func(t *testing.T) {
 		f, _ := newFakePanel(t)
-		c, err := xui.New(f.url, "another-token", time.Second)
+		c, err := xui.New(f.url, "another-token", time.Second, xui.WithPanelOwner(uint32(os.Getuid())))
 		if err != nil {
 			t.Fatal(err)
 		}

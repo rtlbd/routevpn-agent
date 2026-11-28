@@ -42,27 +42,33 @@ type Client struct {
 	base  string // scheme://host:port/basepath (no trailing slash)
 	token string
 	hc    *http.Client
+
+	ownerUID uint32 // who must own the panel's socket (root)
+	procNet  string
 }
 
 // New returns a client for the panel at baseURL (including its base path).
-func New(baseURL, token string, timeout time.Duration) (*Client, error) {
+// Every new connection is checked to lead to a socket of the panel's user
+// before the token is sent (see WithPanelOwner).
+func New(baseURL, token string, timeout time.Duration, opts ...Option) (*Client, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{
-		base:  strings.TrimRight(u.String(), "/"),
-		token: token,
-		hc: &http.Client{
-			Timeout: timeout,
-			// The panel is local; never use a proxy, never follow
-			// redirects (a redirect means a login page, not the API).
-			Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+	c := &Client{base: strings.TrimRight(u.String(), "/"), token: token, procNet: "/proc/net"}
+	for _, o := range opts {
+		o(c)
+	}
+	c.hc = &http.Client{
+		Timeout: timeout,
+		// The panel is local; never use a proxy, never follow
+		// redirects (a redirect means a login page, not the API).
+		Transport: &http.Transport{Proxy: nil, DialContext: c.dialChecked, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-	}, nil
+	}
+	return c, nil
 }
 
 type envelope struct {
@@ -100,6 +106,10 @@ func (c *Client) do(ctx context.Context, method, path string, body any, form url
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		var ue *url.Error
+		if errors.Is(err, ErrUntrustedPanel) && errors.As(err, &ue) {
+			return ue.Err // says who holds the port; nothing was sent
 		}
 		// Never wrap err: a url.Error repeats the URL, which is harmless,
 		// but keep the message short and free of request details.

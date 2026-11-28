@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,7 +76,7 @@ func newFakePanel(t *testing.T) (*fakePanel, *xui.Client) {
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	f.url = srv.URL
-	c, err := xui.New(srv.URL, "test-token", 10*time.Second)
+	c, err := xui.New(srv.URL, "test-token", 10*time.Second, xui.WithPanelOwner(uint32(os.Getuid())))
 	if err != nil {
 		t.Fatal(err)
 	}

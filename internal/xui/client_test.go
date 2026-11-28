@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ func newFake(t *testing.T, h http.HandlerFunc) (*fake, *Client) {
 		f.h(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	c, err := New(srv.URL+"/base/", "tok-123", 5*time.Second)
+	c, err := New(srv.URL+"/base/", "tok-123", 5*time.Second, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +72,7 @@ func (f *fake) count() int {
 }
 
 func TestNewTrimsBaseAndRejectsBadURL(t *testing.T) {
-	c, err := New("http://127.0.0.1:2053/panel-base///", "t", time.Second)
+	c, err := New("http://127.0.0.1:2053/panel-base///", "t", time.Second, testOwner())
 	if err != nil || c.base != "http://127.0.0.1:2053/panel-base" {
 		t.Fatalf("%v %v", c, err)
 	}
@@ -81,7 +82,7 @@ func TestNewTrimsBaseAndRejectsBadURL(t *testing.T) {
 }
 
 func TestNoProxyConfigured(t *testing.T) {
-	c, err := New("http://127.0.0.1:1", "t", time.Second)
+	c, err := New("http://127.0.0.1:1", "t", time.Second, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +251,7 @@ func TestConnectionRefused(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	_ = ln.Close()
-	c, err := New("http://"+addr, "secret-token", 2*time.Second)
+	c, err := New("http://"+addr, "secret-token", 2*time.Second, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +274,7 @@ func TestTimeout(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
-	c, err := New(srv.URL, "t", 100*time.Millisecond)
+	c, err := New(srv.URL, "t", 100*time.Millisecond, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +295,7 @@ func TestTimeoutWhileReadingBody(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
-	c, err := New(srv.URL, "t", 200*time.Millisecond)
+	c, err := New(srv.URL, "t", 200*time.Millisecond, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,7 +314,7 @@ func TestContextCancelled(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	t.Cleanup(func() { close(release) })
-	c, err := New(srv.URL, "t", 10*time.Second)
+	c, err := New(srv.URL, "t", 10*time.Second, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +347,7 @@ func TestBodyCap(t *testing.T) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c, err := New(srv.URL, "t", 60*time.Second)
+	c, err := New(srv.URL, "t", 60*time.Second, testOwner())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,3 +678,7 @@ func TestEveryCallSendsToken(t *testing.T) {
 		}
 	}
 }
+
+// testOwner trusts sockets of the test's own user (the panel is a test
+// server, not root's 3x-ui).
+func testOwner() Option { return WithPanelOwner(uint32(os.Getuid())) } //nolint:gosec // a uid fits in 32 bits
