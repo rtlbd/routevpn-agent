@@ -169,6 +169,20 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 		}
 		v.Engines[p.id] = info
 	}
+	if len(v.Engines) > 0 {
+		tpl, err := x.c.XrayTemplate(ctx)
+		if err != nil {
+			return nil, classify(err)
+		}
+		tags := make([]string, 0, len(v.Engines))
+		for _, e := range v.EngineList() {
+			tags = append(tags, e.Tag)
+		}
+		if why := checkLoopback(tpl, tags); why != "" {
+			v.Fatal = "3x-ui is not safe to manage: " + why
+			v.Engines = map[string]*Info{}
+		}
+	}
 	return v, nil
 }
 

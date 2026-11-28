@@ -42,6 +42,9 @@ type fakePanel struct {
 	bulkCreates, bulkDels []int
 	bulkDelEmails         [][]string
 
+	// xrayTemplate replaces defaultXrayTemplate when set.
+	xrayTemplate string
+
 	// Faults.
 	status map[string]int    // path -> HTTP status to answer with
 	failOn map[string]string // path -> success:false message
@@ -113,6 +116,13 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 			"appStats": map[string]any{"threads": 10, "mem": 1, "uptime": f.xrayUptime}})
 	case post && path == "/panel/api/setting/all":
 		f.reply(w, true, "", f.settings)
+	case post && path == "/panel/api/xray/":
+		tpl := f.xrayTemplate
+		if tpl == "" {
+			tpl = defaultXrayTemplate
+		}
+		doc, _ := json.Marshal(map[string]any{"xraySetting": json.RawMessage(tpl), "inboundTags": []string{}})
+		f.reply(w, true, "", string(doc))
 	case get && path == "/panel/api/inbounds/list":
 		f.reply(w, true, "", f.inbounds)
 	case get && path == "/panel/api/clients/list":
@@ -372,3 +382,12 @@ func vlessInbound(id, port int) map[string]any {
 	return map[string]any{"id": id, "enable": true, "remark": "vless", "listen": "", "port": port, "protocol": "vless",
 		"tag": fmt.Sprintf("inbound-%d", port), "settings": map[string]any{"clients": []any{}, "decryption": "none"}}
 }
+
+// defaultXrayTemplate is 3x-ui v3.10.0's default routing and outbounds.
+const defaultXrayTemplate = `{"routing":{"domainStrategy":"AsIs","rules":[
+ {"inboundTag":["api"],"outboundTag":"api","type":"field"},
+ {"ip":["geoip:private"],"outboundTag":"blocked","type":"field"},
+ {"outboundTag":"blocked","protocol":["bittorrent"],"type":"field"}]},
+"outbounds":[
+ {"protocol":"freedom","settings":{"finalRules":[{"action":"block","ip":["geoip:private"]},{"action":"allow"}]},"tag":"direct"},
+ {"protocol":"blackhole","settings":{},"tag":"blocked"}]}`

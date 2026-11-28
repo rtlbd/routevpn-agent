@@ -190,6 +190,22 @@ func (c *Client) Settings(ctx context.Context) (*Settings, error) {
 	return &s, c.do(ctx, http.MethodPost, "/panel/api/setting/all", nil, nil, &s)
 }
 
+// XrayTemplate returns the panel's Xray configuration template (the
+// routing and outbounds every generated configuration starts from).
+func (c *Client) XrayTemplate(ctx context.Context) (json.RawMessage, error) {
+	var obj string // the panel returns it as a JSON document in a string
+	if err := c.do(ctx, http.MethodPost, "/panel/api/xray/", nil, nil, &obj); err != nil {
+		return nil, err
+	}
+	var doc struct {
+		XraySetting json.RawMessage `json:"xraySetting"`
+	}
+	if err := json.Unmarshal([]byte(obj), &doc); err != nil || len(doc.XraySetting) == 0 {
+		return nil, fmt.Errorf("%w: unexpected Xray template from 3x-ui", ErrUnavailable)
+	}
+	return doc.XraySetting, nil
+}
+
 // IsLoopbackHost tells whether a listen address is loopback only (an empty
 // address means all interfaces).
 func IsLoopbackHost(host string) bool {
