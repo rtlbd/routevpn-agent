@@ -1,0 +1,30 @@
+# Hands this repository's files to the calling job. routevpn-core's
+# agent-e2e workflow runs `uses: rtlbd/routevpn-agent/.github/actions/agent-source@<ref>`:
+# GitHub downloads this repository at that ref to run the action, which only
+# needs this repository's Settings → Actions → General → Access set to
+# "Accessible from repositories owned by rtlbd" (no key or token). The
+# download is the tracked tree without .git.
+name: routevpn-agent source
+description: Copy routevpn-agent's files into the caller's workspace
+inputs:
+  path:
+    description: Directory under the workspace to copy into (must not exist or be empty)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Copy routevpn-agent
+      shell: bash
+      env:
+        DEST: ${{ inputs.path }}
+        REF: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        root=$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)
+        [ -f "$root/go.mod" ] && grep -q '^module github.com/rtlbd/routevpn-agent$' "$root/go.mod" ||
+          { echo "::error::$root is not a routevpn-agent tree"; exit 1; }
+        case "$DEST" in /*|*..*|'') echo "::error::path must be a relative path under the workspace"; exit 1 ;; esac
+        mkdir -p "$GITHUB_WORKSPACE/$DEST"
+        [ -z "$(ls -A "$GITHUB_WORKSPACE/$DEST")" ] || { echo "::error::$DEST is not empty"; exit 1; }
+        cp -a "$root/." "$GITHUB_WORKSPACE/$DEST/"
+        echo "routevpn-agent at $REF copied to $DEST"

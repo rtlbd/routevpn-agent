@@ -5,11 +5,12 @@
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["self-hosted","docker-runner"], like routevpn-core's CI.
 #
-# The Core is a private repository: this workflow reads it with a read-only
-# deploy key in the secret CORE_DEPLOY_KEY (or, instead, a token that can
-# only read that repository in CORE_READ_TOKEN). Repository variables
-# CORE_REPOSITORY and CORE_REF choose the Core and its ref (default
-# rtlbd/routevpn-core at main).
+# The Core is a private repository. It is read without any key or token:
+# routevpn-core's core-source action copies its files here, and GitHub
+# downloads that repository to run the action. That needs routevpn-core's
+# Settings → Actions → General → Access set to "Accessible from repositories
+# owned by rtlbd" (docs/testing.md#ci). The Core ref is fixed in `uses:`
+# below (GitHub does not expand expressions there).
 
 name: e2e
 
@@ -37,10 +38,6 @@ jobs:
     runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
     timeout-minutes: 45
     env:
-      CORE_REPOSITORY: ${{ vars.CORE_REPOSITORY || 'rtlbd/routevpn-core' }}
-      CORE_REF: ${{ vars.CORE_REF || 'main' }}
-      HAS_CORE_KEY: ${{ secrets.CORE_DEPLOY_KEY != '' }}
-      HAS_CORE_TOKEN: ${{ secrets.CORE_READ_TOKEN != '' }}
       # A project and host ports of its own, so this job cannot collide with
       # routevpn-core's e2e job or other stacks on the same Docker host.
       COMPOSE_PROJECT_NAME: rv-agent-e2e-${{ github.run_id }}
@@ -58,34 +55,16 @@ jobs:
       E2E_PREFIX: rv-agent-e2e
       E2E_NET: "10.250.0"
     steps:
-      - name: Check access to the Core
-        run: |
-          if [ "$HAS_CORE_KEY" != true ] && [ "$HAS_CORE_TOKEN" != true ]; then
-            echo "::error::Add a read-only deploy key of $CORE_REPOSITORY as the secret CORE_DEPLOY_KEY (docs/testing.md#ci)"
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: agent
           persist-credentials: false
-      - name: Check out the Core (deploy key)
-        if: env.HAS_CORE_KEY == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: The Core
+        # Until routevpn-core's PR that adds core-source is merged, its branch;
+        # then main.
+        uses: rtlbd/routevpn-core/.github/actions/core-source@claude/routevpn-core-backend-9lct3w
         with:
-          repository: ${{ env.CORE_REPOSITORY }}
-          ref: ${{ env.CORE_REF }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
           path: core
-          persist-credentials: false
-      - name: Check out the Core (token)
-        if: env.HAS_CORE_KEY != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: ${{ env.CORE_REPOSITORY }}
-          ref: ${{ env.CORE_REF }}
-          token: ${{ secrets.CORE_READ_TOKEN }}
-          path: core
-          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: agent/go.mod
@@ -97,9 +76,6 @@ jobs:
           python-version: "3.13"
       - name: Python dependency of the test driver
         run: python -m pip install --disable-pip-version-check cryptography==50.0.1
-      - name: Core version
-        working-directory: core
-        run: git log -1 --format='Core %H (%s)'
       - name: Core secrets and development PKI (throwaway)
         working-directory: core
         run: ./scripts/gen-dev-env.sh
