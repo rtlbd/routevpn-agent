@@ -1,0 +1,422 @@
+// Package xui is a client for the parts of the 3x-ui v3.10.0 panel API the
+// Agent uses. The panel is on loopback; every request carries an admin
+// Bearer token. Behaviour of the panel this code relies on was observed
+// against the real v3.10.0 (docs/3x-ui.md).
+package xui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// SupportedVersion is the only panel version the Agent manages.
+const SupportedVersion = "3.10.0"
+
+// Errors the adapter tells apart.
+var (
+	// ErrUnavailable: the panel did not answer (down, restarting).
+	ErrUnavailable = errors.New("3x-ui unavailable")
+	// ErrUnauthorized: the token was refused (wrong, deleted, or not admin scope).
+	ErrUnauthorized = errors.New("3x-ui refused the API token")
+	// ErrNotFound: the panel reports "record not found".
+	ErrNotFound = errors.New("3x-ui: not found")
+)
+
+// APIError is a request the panel answered with success:false.
+type APIError struct{ Msg string }
+
+func (e *APIError) Error() string { return "3x-ui: " + e.Msg }
+
+// Client talks to one panel.
+type Client struct {
+	base  string // scheme://host:port/basepath (no trailing slash)
+	token string
+	hc    *http.Client
+}
+
+// New returns a client for the panel at baseURL (including its base path).
+func New(baseURL, token string, timeout time.Duration) (*Client, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{
+		base:  strings.TrimRight(u.String(), "/"),
+		token: token,
+		hc: &http.Client{
+			Timeout: timeout,
+			// The panel is local; never use a proxy, never follow
+			// redirects (a redirect means a login page, not the API).
+			Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}, nil
+}
+
+type envelope struct {
+	Success bool            `json:"success"`
+	Msg     string          `json:"msg"`
+	Obj     json.RawMessage `json:"obj"`
+}
+
+// maxBody bounds a response: 20 000 clients' records fit easily.
+const maxBody = 64 << 20
+
+func (c *Client) do(ctx context.Context, method, path string, body any, form url.Values, out any) error {
+	var rd io.Reader
+	ctype := ""
+	switch {
+	case body != nil:
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rd, ctype = bytes.NewReader(raw), "application/json"
+	case form != nil:
+		rd, ctype = strings.NewReader(form.Encode()), "application/x-www-form-urlencoded"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, rd)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	if ctype != "" {
+		req.Header.Set("Content-Type", ctype)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// Never wrap err: a url.Error repeats the URL, which is harmless,
+		// but keep the message short and free of request details.
+		return fmt.Errorf("%w: %s %s", ErrUnavailable, method, path)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return fmt.Errorf("%w: reading %s: %v", ErrUnavailable, path, err)
+	}
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return fmt.Errorf("%w (HTTP %d on %s)", ErrUnauthorized, resp.StatusCode, path)
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return fmt.Errorf("%w (redirected on %s: wrong base path?)", ErrUnauthorized, path)
+	case resp.StatusCode == http.StatusNotFound:
+		return fmt.Errorf("%w: HTTP 404 on %s (wrong XUI_URL base path?)", ErrUnavailable, path)
+	case resp.StatusCode >= 500:
+		return fmt.Errorf("%w: HTTP %d on %s", ErrUnavailable, resp.StatusCode, path)
+	case resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("3x-ui: HTTP %d on %s", resp.StatusCode, path)
+	}
+	var env envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("3x-ui: %s: not a JSON API response", path)
+	}
+	if !env.Success {
+		if strings.Contains(env.Msg, "record not found") || strings.Contains(env.Msg, "not found in any inbound") {
+			return ErrNotFound
+		}
+		return &APIError{Msg: strings.TrimSpace(env.Msg)}
+	}
+	if out != nil && len(env.Obj) > 0 && string(env.Obj) != "null" {
+		if err := json.Unmarshal(env.Obj, out); err != nil {
+			return fmt.Errorf("3x-ui: %s: unexpected response: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// Status is the part of /panel/api/server/status the Agent reads.
+type Status struct {
+	PanelVersion string `json:"panelVersion"`
+	Uptime       uint64 `json:"uptime"` // host uptime, seconds
+	Xray         struct {
+		State    string `json:"state"`
+		ErrorMsg string `json:"errorMsg"`
+		Version  string `json:"version"`
+	} `json:"xray"`
+	AppStats struct {
+		Uptime uint64 `json:"uptime"` // panel process uptime, seconds
+	} `json:"appStats"`
+}
+
+// Status returns the panel's status.
+func (c *Client) Status(ctx context.Context) (*Status, error) {
+	var s Status
+	return &s, c.do(ctx, http.MethodGet, "/panel/api/server/status", nil, nil, &s)
+}
+
+// Settings is the part of the panel settings that decides whether the
+// panel is safe to manage.
+type Settings struct {
+	WebListen      string `json:"webListen"`
+	SubEnable      bool   `json:"subEnable"`
+	SubListen      string `json:"subListen"`
+	SubJSONEnable  bool   `json:"subJsonEnable"`
+	SubClashEnable bool   `json:"subClashEnable"`
+	LDAPEnable     bool   `json:"ldapEnable"`
+	LDAPAutoDelete bool   `json:"ldapAutoDelete"`
+}
+
+// Settings returns the panel settings.
+func (c *Client) Settings(ctx context.Context) (*Settings, error) {
+	var s Settings
+	return &s, c.do(ctx, http.MethodPost, "/panel/api/setting/all", nil, nil, &s)
+}
+
+// Inbound is one inbound as listed by the panel.
+type Inbound struct {
+	ID       int             `json:"id"`
+	Enable   bool            `json:"enable"`
+	Remark   string          `json:"remark"`
+	Listen   string          `json:"listen"`
+	Port     int             `json:"port"`
+	Protocol string          `json:"protocol"`
+	Tag      string          `json:"tag"`
+	Settings json.RawMessage `json:"settings"`
+}
+
+// AWGSettings is an AmneziaWG inbound's settings (server block only).
+type AWGSettings struct {
+	Server *AWGServer `json:"server"`
+}
+
+// AWGServer is the interface-level configuration of an AmneziaWG inbound.
+// The private key is deliberately not decoded.
+type AWGServer struct {
+	PublicKey  string `json:"publicKey"`
+	SubnetIP   string `json:"subnetIp"`
+	SubnetCIDR int    `json:"subnetCidr"`
+	MTU        int    `json:"mtu"`
+
+	ExternalInterface     string `json:"externalInterface"`
+	IPv6Enabled           bool   `json:"ipv6Enabled"`
+	IPv6Subnet            string `json:"ipv6Subnet"`
+	IPv6ExternalInterface string `json:"ipv6ExternalInterface"`
+
+	Jc   int64  `json:"jc"`
+	Jmin int64  `json:"jmin"`
+	Jmax int64  `json:"jmax"`
+	S1   int64  `json:"s1"`
+	S2   int64  `json:"s2"`
+	S3   int64  `json:"s3"`
+	S4   int64  `json:"s4"`
+	H1   string `json:"h1"`
+	H2   string `json:"h2"`
+	H3   string `json:"h3"`
+	H4   string `json:"h4"`
+	I1   string `json:"i1"`
+	I2   string `json:"i2"`
+	I3   string `json:"i3"`
+	I4   string `json:"i4"`
+	I5   string `json:"i5"`
+
+	// The AmneziaWG "3.1" fields. They must be blank or false: their
+	// support in the official clients is not verified (ADR-0006).
+	HeaderProtectionKey    string `json:"headerProtectionKey"`
+	ContentPaddingAddition string `json:"contentPaddingAddition"`
+	RekeyAfterTime         string `json:"rekeyAfterTime"`
+	RekeyTimeout           string `json:"rekeyTimeout"`
+	RejectAfterTime        string `json:"rejectAfterTime"`
+	KeepaliveTimeout       string `json:"keepaliveTimeout"`
+	MaxHandshakeAttempts   string `json:"maxHandshakeAttempts"`
+	RandomTrailers         bool   `json:"randomTrailers"`
+	DisableCookies         bool   `json:"disableCookies"`
+}
+
+// AWG decodes an AmneziaWG inbound's settings. The panel sends them as an
+// object; older builds sent a JSON string, which is accepted too.
+func (in *Inbound) AWG() (*AWGServer, error) {
+	raw := in.Settings
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		raw = json.RawMessage(s)
+	}
+	var st AWGSettings
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("inbound %d: settings: %w", in.ID, err)
+	}
+	if st.Server == nil {
+		return nil, fmt.Errorf("inbound %d: no server settings", in.ID)
+	}
+	return st.Server, nil
+}
+
+// Inbounds lists every inbound.
+func (c *Client) Inbounds(ctx context.Context) ([]Inbound, error) {
+	var out []Inbound
+	return out, c.do(ctx, http.MethodGet, "/panel/api/inbounds/list", nil, nil, &out)
+}
+
+// Traffic is a client's persistent traffic record (bytes). Up is what the
+// client sent, Down what it received.
+type Traffic struct {
+	Up   uint64 `json:"up"`
+	Down uint64 `json:"down"`
+}
+
+// ClientRecord is one client as listed.
+type ClientRecord struct {
+	Email      string   `json:"email"`
+	SubID      string   `json:"subId"`
+	PublicKey  string   `json:"publicKey"`
+	AllowedIPs string   `json:"allowedIPs"`
+	Enable     bool     `json:"enable"`
+	TotalGB    int64    `json:"totalGB"`
+	ExpiryTime int64    `json:"expiryTime"`
+	InboundIDs []int    `json:"inboundIds"`
+	Traffic    *Traffic `json:"traffic"`
+}
+
+// Clients lists every client of the panel.
+func (c *Client) Clients(ctx context.Context) ([]ClientRecord, error) {
+	var out []ClientRecord
+	return out, c.do(ctx, http.MethodGet, "/panel/api/clients/list", nil, nil, &out)
+}
+
+// ClientDetail is one client read back by email.
+type ClientDetail struct {
+	Client struct {
+		Email      string `json:"email"`
+		SubID      string `json:"subId"`
+		PublicKey  string `json:"publicKey"`
+		AllowedIPs string `json:"allowedIPs"`
+		Enable     bool   `json:"enable"`
+		TotalGB    int64  `json:"totalGB"`
+		ExpiryTime int64  `json:"expiryTime"`
+	} `json:"client"`
+	InboundIDs []int `json:"inboundIds"`
+	// TunnelAllowedIPs is what the engine actually holds, per inbound ID
+	// (comma-separated, in order).
+	TunnelAllowedIPs map[string]string `json:"tunnelAllowedIPs"`
+}
+
+// GetClient reads a client back; ErrNotFound when there is none.
+func (c *Client) GetClient(ctx context.Context, email string) (*ClientDetail, error) {
+	var d ClientDetail
+	return &d, c.do(ctx, http.MethodGet, "/panel/api/clients/get/"+url.PathEscape(email), nil, nil, &d)
+}
+
+// ClientSpec is a full client definition. Updates replace the whole
+// client, so every field the Agent relies on is always sent: enable (an
+// omitted enable disables the client), the limits at 0 (3x-ui removes a
+// client that reaches them), and the public key (without one, 3x-ui
+// generates a private key).
+type ClientSpec struct {
+	Email      string   `json:"email"`
+	SubID      string   `json:"subId"`
+	PublicKey  string   `json:"publicKey"`
+	AllowedIPs []string `json:"allowedIPs"`
+	Enable     bool     `json:"enable"`
+	TotalGB    int64    `json:"totalGB"`
+	ExpiryTime int64    `json:"expiryTime"`
+	LimitIP    int      `json:"limitIp"`
+	Comment    string   `json:"comment"`
+}
+
+type addBody struct {
+	Client     ClientSpec `json:"client"`
+	InboundIDs []int      `json:"inboundIds"`
+}
+
+// AddClient creates a client on one inbound.
+func (c *Client) AddClient(ctx context.Context, spec ClientSpec, inboundID int) error {
+	return c.do(ctx, http.MethodPost, "/panel/api/clients/add", addBody{Client: spec, InboundIDs: []int{inboundID}}, nil, nil)
+}
+
+// UpdateClient replaces a client.
+func (c *Client) UpdateClient(ctx context.Context, spec ClientSpec) error {
+	return c.do(ctx, http.MethodPost, "/panel/api/clients/update/"+url.PathEscape(spec.Email), spec, nil, nil)
+}
+
+// DeleteClient removes a client from every inbound; ErrNotFound when there
+// was none.
+func (c *Client) DeleteClient(ctx context.Context, email string) error {
+	return c.do(ctx, http.MethodPost, "/panel/api/clients/del/"+url.PathEscape(email), nil, nil, nil)
+}
+
+// Skipped is an item a bulk call did not process.
+type Skipped struct {
+	Email  string `json:"email"`
+	Reason string `json:"reason"`
+}
+
+// BulkCreate creates several clients. Note: unlike AddClient, the panel
+// does not check addresses against the inbound's subnets here, so callers
+// must (docs/3x-ui.md).
+func (c *Client) BulkCreate(ctx context.Context, items []BulkItem) (created int, skipped []Skipped, err error) {
+	body := make([]addBody, len(items))
+	for i, it := range items {
+		body[i] = addBody{Client: it.Spec, InboundIDs: []int{it.InboundID}}
+	}
+	var out struct {
+		Created int       `json:"created"`
+		Skipped []Skipped `json:"skipped"`
+	}
+	err = c.do(ctx, http.MethodPost, "/panel/api/clients/bulkCreate", body, nil, &out)
+	return out.Created, out.Skipped, err
+}
+
+// BulkItem is one client for BulkCreate.
+type BulkItem struct {
+	Spec      ClientSpec
+	InboundID int
+}
+
+// BulkDelete removes several clients.
+func (c *Client) BulkDelete(ctx context.Context, emails []string) (deleted int, skipped []Skipped, err error) {
+	var out struct {
+		Deleted int       `json:"deleted"`
+		Skipped []Skipped `json:"skipped"`
+	}
+	err = c.do(ctx, http.MethodPost, "/panel/api/clients/bulkDel", map[string]any{"emails": emails, "keepTraffic": false}, nil, &out)
+	return out.Deleted, out.Skipped, err
+}
+
+// AWGPeer is a live AmneziaWG peer as the running engine reports it.
+type AWGPeer struct {
+	InboundID  int    `json:"inboundId"`
+	Tag        string `json:"tag"`
+	Email      string `json:"email"`
+	AllowedIPs string `json:"allowedIPs"`
+	Handshake  int64  `json:"handshake"` // unix ms; 0 = never
+	Up         uint64 `json:"up"`        // live device counters, reset on peer changes
+	Down       uint64 `json:"down"`
+	Online     bool   `json:"online"`
+}
+
+// AWGLogs is the live engine state.
+type AWGLogs struct {
+	Running bool      `json:"running"`
+	Peers   []AWGPeer `json:"peers"`
+}
+
+// MaxLogPeers is the most peers one amneziawglogs call returns.
+const MaxLogPeers = 10000
+
+// AmneziaWGLogs returns live peers (at most count, 1..MaxLogPeers),
+// optionally only those of one inbound tag.
+func (c *Client) AmneziaWGLogs(ctx context.Context, count int, tag string) (*AWGLogs, error) {
+	if count < 1 || count > MaxLogPeers {
+		count = MaxLogPeers
+	}
+	var form url.Values
+	if tag != "" {
+		form = url.Values{"filter": {tag}}
+	}
+	var out AWGLogs
+	return &out, c.do(ctx, http.MethodPost, "/panel/api/server/amneziawglogs/"+strconv.Itoa(count), nil, form, &out)
+}

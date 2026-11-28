@@ -1,0 +1,372 @@
+// RouteVPN Agent protocol, version 1: the contract between the RouteVPN Core
+// node gateway and the RouteVPN Agent running on each VPN node.
+//
+// Semantics, security rules and versioning: docs/grpc/agent-protocol.md.
+// Only additive changes are allowed within v1; field numbers are never
+// reused (enforced by `buf breaking`).
+syntax = "proto3";
+
+package routevpn.agent.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1;agentv1";
+
+// AgentService is served by the Core node gateway. The Agent always dials
+// out to the Core; nodes expose no management port.
+//
+// Transport: gRPC over TLS 1.3. RegisterNode is the only method that may be
+// called without a client certificate; every other method requires mutual
+// TLS with a current, unrevoked certificate issued to the calling node.
+service AgentService {
+  // RegisterNode exchanges a one-time enrolment token and a certificate
+  // signing request for the node's first client certificate. The token is
+  // single use and expires one hour after it was issued.
+  rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+
+  // RenewCertificate issues a new client certificate for a new key pair.
+  // Authenticated with the node's current certificate.
+  rpc RenewCertificate(RenewCertificateRequest) returns (RenewCertificateResponse);
+
+  // Heartbeat reports liveness, engine status and metrics. Agents call it
+  // every heartbeat_interval; missed heartbeats make the node unhealthy.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // Connect is the long-lived command stream (mutual TLS). The Agent opens
+  // it after enrolment and keeps it open, reconnecting with backoff. The
+  // Core sends commands (ConnectResponse); the Agent answers every command
+  // with exactly one CommandResult and sends events (ConnectRequest). A new
+  // stream from the same node replaces the previous one.
+  rpc Connect(stream ConnectRequest) returns (stream ConnectResponse);
+}
+
+// --- Connect stream ----------------------------------------------------------
+
+// ConnectRequest is a message from the Agent on the Connect stream.
+message ConnectRequest {
+  oneof body {
+    CommandResult result = 1;
+    Event event = 2;
+  }
+}
+
+// ConnectResponse is a command from the Core on the Connect stream.
+message ConnectResponse {
+  // UUID. Agents treat a repeated command_id as a replay and return the
+  // cached result (for at least 10 minutes).
+  string command_id = 1;
+  // The Core stops waiting for the result after this time.
+  google.protobuf.Timestamp deadline = 2;
+  oneof command {
+    EnsurePeer ensure_peer = 10;
+    RevokePeer revoke_peer = 11;
+    Reconcile reconcile = 12;
+  }
+}
+
+// Peer is the desired state of one VPN peer on the node.
+message Peer {
+  // Core UUID of the peer; the Agent maps it to the engine's client ID.
+  string peer_id = 1;
+  // The client's public key, 32 bytes. Never a private key.
+  bytes public_key = 2;
+  // The client's tunnel addresses: one IPv4 /32, then one IPv6 /128 when
+  // the engine is dual stack (EngineInfo.ipv6_subnet). Inside the engine's
+  // subnets; the Agent applies them exactly and in this order.
+  repeated string allowed_ips = 3;
+  // Increases with every change of the peer's desired state. The Agent
+  // ignores commands with a lower generation than the last it applied.
+  uint64 generation = 4;
+  // The engine (EngineInfo.engine_id) the peer belongs to. Empty means
+  // "default", the only engine of an Agent that reports one engine.
+  string engine_id = 5;
+}
+
+// EnsurePeer creates the peer, or updates it if it differs. Idempotent.
+message EnsurePeer {
+  Peer peer = 1;
+}
+
+// RevokePeer removes the peer if present. Removing an absent peer succeeds.
+// The Agent keeps a tombstone so a late EnsurePeer with a lower generation
+// cannot recreate it.
+message RevokePeer {
+  string peer_id = 1;
+  uint64 generation = 2;
+}
+
+// Reconcile makes the node's RouteVPN-managed peers equal to `desired`:
+// create missing, update changed, remove extras. Peers not managed by
+// RouteVPN are never touched. A desired peer whose generation is not above
+// a tombstone the Agent holds for it is not applied (it was revoked after
+// the snapshot was taken). The Agent applies commands in the order it
+// receives them.
+message Reconcile {
+  repeated Peer desired = 1;
+  // Identifies this snapshot in logs and results.
+  string snapshot_id = 2;
+}
+
+// CommandStatus is the outcome of a command.
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  COMMAND_STATUS_OK = 1;
+  // Permanent: the command is malformed; the Core does not retry it.
+  COMMAND_STATUS_INVALID_ARGUMENT = 2;
+  // Transient: the engine is unavailable; the Core retries with backoff.
+  COMMAND_STATUS_UNAVAILABLE = 3;
+  // The node cannot apply it now (for example the engine is not set up).
+  COMMAND_STATUS_FAILED_PRECONDITION = 4;
+  COMMAND_STATUS_INTERNAL = 5;
+}
+
+// CommandResult answers one command.
+message CommandResult {
+  string command_id = 1;
+  CommandStatus status = 2;
+  // Short detail for non-OK results (at most 500 characters, no secrets).
+  string message = 3;
+  oneof result {
+    EnsurePeerResult ensure_peer = 10;
+    RevokePeerResult revoke_peer = 11;
+    ReconcileResult reconcile = 12;
+  }
+}
+
+message EnsurePeerResult {
+  // The generation now applied (higher than requested if a newer command
+  // was applied first).
+  uint64 applied_generation = 1;
+}
+
+message RevokePeerResult {
+  // False when the peer was already absent.
+  bool removed = 1;
+}
+
+message ReconcileResult {
+  uint32 created = 1;
+  uint32 updated = 2;
+  uint32 removed = 3;
+  // Every peer in `desired` with the generation now applied.
+  repeated AppliedPeer applied = 4;
+}
+
+message AppliedPeer {
+  string peer_id = 1;
+  uint64 generation = 2;
+}
+
+// Event is something the Agent observed.
+message Event {
+  oneof event {
+    PeerHandshakes peer_handshakes = 1;
+    EngineRestarted engine_restarted = 2;
+    PeerDrift peer_drift = 3;
+    PeerUsage peer_usage = 4;
+  }
+}
+
+// PeerHandshakes reports peers whose latest handshake advanced since the
+// last report (session telemetry), at most 1000 per message.
+message PeerHandshakes {
+  repeated PeerHandshake handshakes = 1;
+}
+
+message PeerHandshake {
+  string peer_id = 1;
+  google.protobuf.Timestamp latest_handshake = 2;
+  // Cumulative engine counters since `counter_epoch` began.
+  uint64 rx_bytes = 3;
+  uint64 tx_bytes = 4;
+  string counter_epoch = 5;
+}
+
+// EngineRestarted reports that the engine restarted (counters reset, peers
+// may be missing). The Core schedules a reconciliation.
+message EngineRestarted {
+  string counter_epoch = 1;
+}
+
+// PeerDrift reports RouteVPN-managed peers that differ from what the Agent
+// last applied. The Core schedules a reconciliation.
+message PeerDrift {
+  repeated string peer_ids = 1;
+}
+
+// PeerUsage reports peers' cumulative traffic counters for usage
+// accounting, at most 1000 samples per message. The counters are the
+// engine's persistent per-peer counters (with 3x-ui, the client traffic
+// totals, which survive restarts), not the live interface counters that
+// reset on every peer change.
+message PeerUsage {
+  repeated PeerUsageSample samples = 1;
+}
+
+message PeerUsageSample {
+  string peer_id = 1;
+  // Bytes received from and sent to the client since the epoch began, at
+  // most 2^62-1 (larger values are ignored as invalid).
+  uint64 rx_bytes = 2;
+  uint64 tx_bytes = 3;
+  // Increases whenever the counters restart from zero for a reason the
+  // Agent knows (for example the peer was re-created in the engine). The
+  // Core ignores samples with a lower epoch than the last it accepted.
+  uint64 epoch = 4;
+  // Increases with every sample of the peer within an epoch; the Core
+  // ignores a sample whose sequence it has already accepted, so a
+  // redelivered report never counts twice.
+  uint64 sequence = 5;
+  // When the Agent read the counters.
+  google.protobuf.Timestamp observed_at = 6;
+}
+
+message RegisterNodeRequest {
+  // The token shown once to the operator when it was issued.
+  string enrolment_token = 1;
+  // PKCS#10 certificate signing request (DER) for a key pair generated on
+  // the node (ECDSA P-256, ECDSA P-384 or Ed25519). The private key never
+  // leaves the node. The Core ignores the requested subject and extensions.
+  bytes csr_der = 2;
+  // Semantic version of the Agent, e.g. "1.4.2".
+  string agent_version = 3;
+  // Optional features the Agent supports, e.g. "engine.3xui".
+  repeated string capabilities = 4;
+}
+
+message RegisterNodeResponse {
+  // The node this certificate identifies (also in the certificate's URI
+  // SAN spiffe://routevpn/node/{node_id}).
+  string node_id = 1;
+  // Issued certificate and the chain to present with it.
+  IssuedCertificate certificate = 2;
+  // How often to call Heartbeat.
+  google.protobuf.Duration heartbeat_interval = 3;
+}
+
+message RenewCertificateRequest {
+  // PKCS#10 certificate signing request (DER) for a new key pair. Reusing
+  // the key of any earlier certificate is rejected.
+  bytes csr_der = 1;
+}
+
+message RenewCertificateResponse {
+  IssuedCertificate certificate = 1;
+}
+
+// IssuedCertificate is a client certificate issued by the Core.
+message IssuedCertificate {
+  // The leaf certificate (DER).
+  bytes certificate_der = 1;
+  // Intermediate CA certificates (DER), starting with the leaf's issuer,
+  // excluding the leaf and the root. Present them together with the leaf.
+  repeated bytes chain_der = 2;
+  google.protobuf.Timestamp not_after = 3;
+  // Renew after this time (two thirds of the certificate lifetime).
+  google.protobuf.Timestamp renew_after = 4;
+}
+
+// EngineStatus is the Agent's view of the local VPN engine.
+enum EngineStatus {
+  ENGINE_STATUS_UNSPECIFIED = 0;
+  // The engine is running and manageable.
+  ENGINE_STATUS_OK = 1;
+  // The engine runs with problems (for example its management API is slow).
+  ENGINE_STATUS_DEGRADED = 2;
+  // The engine is not running or cannot be managed.
+  ENGINE_STATUS_DOWN = 3;
+}
+
+message HeartbeatRequest {
+  string agent_version = 1;
+  EngineStatus engine_status = 2;
+  // Short human-readable detail for DEGRADED or DOWN (at most 200
+  // characters). Must not contain secrets.
+  string engine_message = 3;
+  NodeMetrics metrics = 4;
+  repeated string capabilities = 5;
+  // The engine's client-facing configuration. Required before the node
+  // receives peers; send it in every heartbeat (it may change). An Agent
+  // with one engine sends it here; its engine_id is "default".
+  EngineInfo engine = 6;
+  // Every engine of the node, for Agents managing several (for example two
+  // 3x-ui inbounds with different ports or obfuscation). When non-empty it
+  // replaces `engine`. Requires the capability "engines.v1". Engine IDs and
+  // listen ports must be unique, and subnets must not overlap. An engine
+  // missing from a heartbeat is withdrawn: it gets no new peers.
+  repeated EngineInfo engines = 7;
+}
+
+// EngineInfo describes the VPN engine clients connect to.
+message EngineInfo {
+  // Engine kind; "amneziawg" is the only one supported.
+  string kind = 1;
+  // The server's public key (32 bytes).
+  bytes server_public_key = 2;
+  // The UDP port the engine listens on.
+  uint32 listen_port = 3;
+  // Client-relevant engine parameters by configuration-file key (for
+  // AmneziaWG the obfuscation parameters, e.g. "Jc" -> "4"). The Core
+  // validates keys and values for the kind.
+  map<string, string> params = 4;
+  // The engine's IPv4 tunnel subnet in CIDR form, e.g. "10.8.1.0/24". The
+  // Core places peers on the node only while its address pool equals this
+  // subnet (3x-ui silently replaces addresses outside it).
+  string ipv4_subnet = 5;
+  // Identifies the engine on the node: 1-32 characters of a-z, 0-9, "_"
+  // and "-", starting with a letter or digit. Empty means "default". Peers
+  // name it in Peer.engine_id.
+  string engine_id = 6;
+  // The engine's IPv6 tunnel subnet (for example "fd86:ea04:1115::/64"),
+  // empty when the engine has no IPv6. IPv6 is an addition to IPv4, never
+  // instead of it. Peers get an IPv6 address only while the node's IPv6
+  // pool for the engine equals this subnet.
+  string ipv6_subnet = 7;
+}
+
+// NodeMetrics is a point-in-time sample of node resource use.
+message NodeMetrics {
+  // CPU utilisation over the last interval, 0 to 100.
+  double cpu_percent = 1;
+  uint64 memory_used_bytes = 2;
+  uint64 memory_total_bytes = 3;
+  // Network throughput of the VPN interface over the last interval.
+  uint64 rx_bytes_per_second = 4;
+  uint64 tx_bytes_per_second = 5;
+  // Peers currently configured in the engine.
+  uint32 active_peers = 6;
+  uint64 uptime_seconds = 7;
+}
+
+// AdminState is the operator-controlled state of a node.
+enum AdminState {
+  ADMIN_STATE_UNSPECIFIED = 0;
+  // Receives new peers.
+  ADMIN_STATE_ENABLED = 1;
+  // Receives no new peers.
+  ADMIN_STATE_DISABLED = 2;
+  // Under maintenance: receives no new peers.
+  ADMIN_STATE_MAINTENANCE = 3;
+  // Receives no new peers; existing peers stay until they are moved.
+  ADMIN_STATE_DRAINING = 4;
+}
+
+// HealthState is the Core's view of a node's health.
+enum HealthState {
+  HEALTH_STATE_UNSPECIFIED = 0;
+  // No heartbeat received yet.
+  HEALTH_STATE_UNKNOWN = 1;
+  HEALTH_STATE_HEALTHY = 2;
+  // Heartbeats are missing or report an engine problem.
+  HEALTH_STATE_UNHEALTHY = 3;
+}
+
+message HeartbeatResponse {
+  google.protobuf.Timestamp server_time = 1;
+  google.protobuf.Duration heartbeat_interval = 2;
+  AdminState admin_state = 3;
+  HealthState health = 4;
+  // When the certificate used for this call should be renewed.
+  google.protobuf.Timestamp certificate_renew_after = 5;
+}

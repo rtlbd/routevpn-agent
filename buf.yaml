@@ -1,0 +1,12 @@
+# buf configuration for the Agent protocol (a copy of the Core's contract).
+# The proto file must stay identical to the Core's apart from go_package:
+# scripts/check-proto-sync.sh compares them.
+version: v2
+modules:
+  - path: api/proto
+lint:
+  use:
+    - STANDARD
+breaking:
+  use:
+    - FILE

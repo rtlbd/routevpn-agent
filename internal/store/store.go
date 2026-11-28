@@ -1,0 +1,329 @@
+// Package store keeps the Agent's local state in one bbolt file
+// (STATE_DIR/agent.db): the generation applied for each peer, tombstones
+// of revoked peers, and the usage counter epochs. 3x-ui holds the peers
+// themselves; this is what it cannot hold. The file is locked, so two
+// Agents can never use the same state.
+package store
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+var (
+	bucketApplied    = []byte("applied")
+	bucketTombstones = []byte("tombstones")
+	bucketUsage      = []byte("usage")
+	bucketMeta       = []byte("meta")
+)
+
+// TombstoneRetention is how long a revoked peer's tombstone is kept. The
+// Core's commands expire after 20 s and its jobs retry for at most about an
+// hour, so a late command is far older than this allows.
+const TombstoneRetention = 30 * 24 * time.Hour
+
+// Applied is what the Agent last applied for a peer.
+type Applied struct {
+	Generation uint64    `json:"gen"`
+	Engine     string    `json:"engine"`
+	At         time.Time `json:"at"`
+}
+
+// Tombstone marks a revoked peer: commands with a generation not above it
+// must not bring the peer back.
+type Tombstone struct {
+	Generation uint64    `json:"gen"`
+	At         time.Time `json:"at"`
+}
+
+// Usage is the state of a peer's cumulative traffic report.
+type Usage struct {
+	Epoch    uint64 `json:"epoch"`
+	Sequence uint64 `json:"seq"`
+	Rx       uint64 `json:"rx"`
+	Tx       uint64 `json:"tx"`
+	// Reported is false until the current values were sent.
+	Reported bool `json:"reported"`
+}
+
+// Store is safe for concurrent use.
+type Store struct{ db *bolt.DB }
+
+// Open opens (or creates) the database. A second Agent on the same file
+// fails after timeout.
+func Open(path string, timeout time.Duration) (*Store, error) {
+	db, err := bolt.Open(path, 0o600, &bolt.Options{Timeout: timeout})
+	if errors.Is(err, bolt.ErrTimeout) {
+		return nil, fmt.Errorf("store %s: locked by another process (is another routevpn-agent running?)", path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store %s: %w", path, err)
+	}
+	err = db.Update(func(tx *bolt.Tx) error {
+		for _, b := range [][]byte{bucketApplied, bucketTombstones, bucketUsage, bucketMeta} {
+			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &Store{db: db}, nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+func get[T any](tx *bolt.Tx, bucket []byte, key string) (*T, error) {
+	raw := tx.Bucket(bucket).Get([]byte(key))
+	if raw == nil {
+		return nil, nil
+	}
+	var v T
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("store: %s/%s: %w", bucket, key, err)
+	}
+	return &v, nil
+}
+
+func put(tx *bolt.Tx, bucket []byte, key string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return tx.Bucket(bucket).Put([]byte(key), raw)
+}
+
+// PeerState is a peer's applied generation and tombstone, either may be nil.
+func (s *Store) PeerState(peerID string) (applied *Applied, tomb *Tombstone, err error) {
+	err = s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		if applied, err = get[Applied](tx, bucketApplied, peerID); err != nil {
+			return err
+		}
+		tomb, err = get[Tombstone](tx, bucketTombstones, peerID)
+		return err
+	})
+	return applied, tomb, err
+}
+
+// SetApplied records that generation gen of the peer is on the engine.
+func (s *Store) SetApplied(peerID string, a Applied) error {
+	return s.db.Update(func(tx *bolt.Tx) error { return put(tx, bucketApplied, peerID, a) })
+}
+
+// SetAppliedMany records several peers in one transaction.
+func (s *Store) SetAppliedMany(m map[string]Applied) error {
+	if len(m) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		for id, a := range m {
+			if err := put(tx, bucketApplied, id, a); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Revoke removes the applied record and raises the tombstone to gen (it
+// never lowers one).
+func (s *Store) Revoke(peerID string, gen uint64, now time.Time) error {
+	return s.db.Update(func(tx *bolt.Tx) error { return revoke(tx, peerID, gen, now) })
+}
+
+func revoke(tx *bolt.Tx, peerID string, gen uint64, now time.Time) error {
+	if err := tx.Bucket(bucketApplied).Delete([]byte(peerID)); err != nil {
+		return err
+	}
+	t, err := get[Tombstone](tx, bucketTombstones, peerID)
+	if err != nil {
+		return err
+	}
+	if t != nil && t.Generation >= gen {
+		return nil
+	}
+	return put(tx, bucketTombstones, peerID, Tombstone{Generation: gen, At: now})
+}
+
+// Forget removes the applied record of peers a reconciliation removed
+// (they were not revoked, so no tombstone).
+func (s *Store) Forget(peerIDs []string) error {
+	if len(peerIDs) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		for _, id := range peerIDs {
+			if err := tx.Bucket(bucketApplied).Delete([]byte(id)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// AllApplied returns every applied record.
+func (s *Store) AllApplied() (map[string]Applied, error) {
+	out := map[string]Applied{}
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketApplied).ForEach(func(k, v []byte) error {
+			var a Applied
+			if err := json.Unmarshal(v, &a); err != nil {
+				return fmt.Errorf("store: applied/%s: %w", k, err)
+			}
+			out[string(k)] = a
+			return nil
+		})
+	})
+	return out, err
+}
+
+// Tombstones returns every tombstone.
+func (s *Store) Tombstones() (map[string]Tombstone, error) {
+	out := map[string]Tombstone{}
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketTombstones).ForEach(func(k, v []byte) error {
+			var t Tombstone
+			if err := json.Unmarshal(v, &t); err != nil {
+				return fmt.Errorf("store: tombstones/%s: %w", k, err)
+			}
+			out[string(k)] = t
+			return nil
+		})
+	})
+	return out, err
+}
+
+// PruneTombstones deletes tombstones older than TombstoneRetention.
+func (s *Store) PruneTombstones(now time.Time) (int, error) {
+	n := 0
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketTombstones)
+		var old [][]byte
+		err := b.ForEach(func(k, v []byte) error {
+			var t Tombstone
+			if json.Unmarshal(v, &t) == nil && now.Sub(t.At) > TombstoneRetention {
+				old = append(old, append([]byte(nil), k...))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		for _, k := range old {
+			if err := b.Delete(k); err != nil {
+				return err
+			}
+		}
+		n = len(old)
+		return nil
+	})
+	return n, err
+}
+
+// NewUsageEpoch starts a new counter epoch for peers whose engine counters
+// restart from zero (the client was created again).
+func (s *Store) NewUsageEpoch(peerIDs ...string) error {
+	if len(peerIDs) == 0 {
+		return nil
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		for _, id := range peerIDs {
+			u, err := get[Usage](tx, bucketUsage, id)
+			if err != nil {
+				return err
+			}
+			next := Usage{Epoch: 1}
+			if u != nil {
+				next.Epoch = u.Epoch + 1
+			}
+			if err := put(tx, bucketUsage, id, next); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Sample is one observed reading of a peer's cumulative counters.
+type Sample struct {
+	PeerID string
+	Rx, Tx uint64
+	Epoch  uint64
+	Seq    uint64
+}
+
+// ObserveUsage records readings and returns the samples to report: peers
+// whose counters changed since the last report, or that were never
+// reported. A counter that went down starts a new epoch.
+func (s *Store) ObserveUsage(readings map[string][2]uint64) ([]Sample, error) {
+	var out []Sample
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		for id, r := range readings {
+			u, err := get[Usage](tx, bucketUsage, id)
+			if err != nil {
+				return err
+			}
+			if u == nil {
+				u = &Usage{Epoch: 1}
+			}
+			rx, txb := r[0], r[1]
+			if rx < u.Rx || txb < u.Tx {
+				u = &Usage{Epoch: u.Epoch + 1}
+			}
+			if u.Reported && rx == u.Rx && txb == u.Tx {
+				continue
+			}
+			u.Rx, u.Tx = rx, txb
+			u.Sequence++
+			u.Reported = true
+			if err := put(tx, bucketUsage, id, u); err != nil {
+				return err
+			}
+			out = append(out, Sample{PeerID: id, Rx: rx, Tx: txb, Epoch: u.Epoch, Seq: u.Sequence})
+		}
+		return nil
+	})
+	return out, err
+}
+
+// UnreportUsage marks samples as not sent (the message failed), so the
+// next round sends them again with a new sequence.
+func (s *Store) UnreportUsage(peerIDs []string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		for _, id := range peerIDs {
+			u, err := get[Usage](tx, bucketUsage, id)
+			if err != nil || u == nil {
+				return err
+			}
+			u.Reported = false
+			if err := put(tx, bucketUsage, id, u); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// Meta reads a small string value.
+func (s *Store) Meta(key string) (string, error) {
+	var v string
+	err := s.db.View(func(tx *bolt.Tx) error {
+		v = string(tx.Bucket(bucketMeta).Get([]byte(key)))
+		return nil
+	})
+	return v, err
+}
+
+// SetMeta writes a small string value.
+func (s *Store) SetMeta(key, value string) error {
+	return s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bucketMeta).Put([]byte(key), []byte(value)) })
+}
