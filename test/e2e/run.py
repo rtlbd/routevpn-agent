@@ -186,7 +186,9 @@ def start_panel(name, ip, extra_net=None):
             "--device", "/dev/net/tun", "--entrypoint", "sh", XUI_IMAGE, "-c",
             # Restarted when it exits, like the x-ui systemd service.
             "/usr/local/x-ui/x-ui setting -port 2053 -webBasePath rve2e -listenIP 127.0.0.1 >/dev/null 2>&1; "
-            "trap 'exit 0' TERM; while :; do /usr/local/x-ui/x-ui run & wait $!; sleep 1; done"]
+            # The PID file lets the test signal 3x-ui from inside the container
+            # (host PIDs mean nothing to a CI job in its own PID namespace).
+            "trap 'exit 0' TERM; while :; do /usr/local/x-ui/x-ui run & echo $! > /run/xui.pid; wait $!; sleep 1; done"]
     sh(*args)
     if extra_net:
         sh("docker", "network", "connect", extra_net, name)
@@ -422,9 +424,9 @@ def main():
     tx_before = usage_tx()
     mark = len(agent_log_lines())
     since = core_sql("SELECT clock_timestamp()")
-    pids = [l.split()[0] for l in sh("docker", "top", NODE, "-o", "pid,args").splitlines()[1:] if l.split()[1:] == ["/usr/local/x-ui/x-ui", "run"]]
-    check(len(pids) == 1, "found the 3x-ui process")
-    os.kill(int(pids[0]), 15)
+    alive = subprocess.run(["docker", "exec", NODE, "sh", "-c", 'kill -0 "$(cat /run/xui.pid)"'], capture_output=True)
+    check(alive.returncode == 0, "found the 3x-ui process")
+    sh("docker", "exec", NODE, "sh", "-c", 'kill -TERM "$(cat /run/xui.pid)"')
     wait("the Agent to see the restart", lambda: any("engine restarted" in l for l in agent_log_lines()[mark:]), 120, 2)
     check(True, "the Agent detected the 3x-ui restart and reported it")
     q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'engine_restarted' "
@@ -466,6 +468,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except BaseException:
+        # The containers are removed below: show the Agent's log first.
+        r = subprocess.run(["docker", "logs", "--tail", "80", AGENT], capture_output=True, text=True)
+        print(f"\n--- the Agent's last log lines ({AGENT}) ---\n{r.stdout}{r.stderr}", flush=True)
+        raise
     finally:
         if os.environ.get("E2E_KEEP") != "1":
             for c in (AGENT, CLIENT, SINK, NODE):
