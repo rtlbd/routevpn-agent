@@ -243,6 +243,34 @@ def agent_logs():
     return r.stdout + r.stderr
 
 
+def xray_uptime():
+    s = panel(NODE, "GET", "/panel/api/server/status")
+    return s["appStats"]["uptime"] if s["xray"]["state"] == "running" else 0
+
+
+def settle(node_id, changed_at, what):
+    """Waits until 3x-ui has applied a client change made by changed_at
+    (Unix seconds) and everything it caused is over. 3x-ui restarts Xray to
+    apply a client change within its 30 s check (docs/3x-ui.md); the Agent
+    reports each restart from its 30 s monitor and the Core reconciles. A
+    later step then sees none of that."""
+    wait(f"3x-ui to apply {what}", lambda: time.time() >= changed_at + 35, 60, 1)
+    wait(f"the Agent to see the Xray restart for {what}", lambda: xray_uptime() >= 35, 90, 2)
+    q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status IN ('pending', 'running') "
+         f"AND payload->>'node_id' = '{node_id}'")
+    wait("no reconciliation pending in the Core", lambda: core_sql(q) == "0", 90, 2)
+
+
+def restart_reported(mark, after):
+    """The Agent logged a restart since mark for an Xray started at or after
+    `after` (Unix seconds)."""
+    for line in agent_log_lines()[mark:]:
+        m = re.search(r"xray_started=(\d+)", line)
+        if "engine restarted" in line and m and int(m.group(1)) >= after:
+            return True
+    return False
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     step("setup: networks, the node's and the client's 3x-ui, the HTTP sink")
@@ -400,6 +428,9 @@ def main():
     other_pub = keypair()[1]
     panel(NODE, "POST", "/panel/api/clients/add", {"client": {"email": "operator-test", "publicKey": other_pub, "enable": True,
                                                               "allowedIPs": ["10.70.0.200/32"]}, "inboundIds": [inbound["id"]]})
+    # That restarts Xray, which the Agent reports and the Core reconciles:
+    # let it pass, so it cannot repair the deletion below first.
+    settle(node_id, time.time(), "the operator's client")
     # The Core also reconciles every node once per 15-minute bucket (the
     # first soon after it connects). Let this bucket's run finish first, so
     # the repair below comes from the Agent's drift report.
@@ -416,18 +447,23 @@ def main():
     wait("the Agent to report the drift", lambda: any("peers drifted" in l for l in agent_log_lines()[mark:]), 90, 2)
     check(True, "the Agent detected the drift and reported it")
     wait("a reconciliation to restore the client", lambda: email in managed_clients(), 90, 2)
+    restored_at = time.time()
     check(managed_clients()[email]["allowedIPs"] == "10.70.0.2/32,fd70::2/128", "client restored with its addresses")
     wait("the tunnel after the repair", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
     check(True, "tunnel works again")
 
     step("the 3x-ui service restarts: the Agent reports it and the Core reconciles")
+    # The repair restarts Xray too; only the service restart may count here.
+    settle(node_id, restored_at, "the repair")
     tx_before = usage_tx()
     mark = len(agent_log_lines())
     since = core_sql("SELECT clock_timestamp()")
     alive = subprocess.run(["docker", "exec", NODE, "sh", "-c", 'kill -0 "$(cat /run/xui.pid)"'], capture_output=True)
     check(alive.returncode == 0, "found the 3x-ui process")
+    killed_at = int(time.time())
     sh("docker", "exec", NODE, "sh", "-c", 'kill -TERM "$(cat /run/xui.pid)"')
-    wait("the Agent to see the restart", lambda: any("engine restarted" in l for l in agent_log_lines()[mark:]), 120, 2)
+    # The Agent's start time is rounded to seconds (restartSlack in agent.go).
+    wait("the Agent to see the restart", lambda: restart_reported(mark, killed_at - 2), 120, 2)
     check(True, "the Agent detected the 3x-ui restart and reported it")
     q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'engine_restarted' "
          f"AND payload->>'node_id' = '{node_id}' AND created_at >= '{since}'")

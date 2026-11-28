@@ -133,17 +133,22 @@ func (a *Agent) reportUsageLocked(ctx context.Context) {
 // asks the Core to reconcile the peers that differ.
 func (a *Agent) driftLoop(ctx context.Context, _ *gateway.Conn) {
 	for a.sleep(ctx, a.o.Config.DriftInterval) {
-		ids, err := a.Drift(ctx)
-		if err != nil || len(ids) == 0 {
-			continue
-		}
-		a.log.Info("peers drifted from the applied state; asking the Core to reconcile", slog.Int("peers", len(ids)))
-		if len(ids) > maxBatch {
-			ids = ids[:maxBatch]
-		}
-		a.trySend(ctx, &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Event{Event: &agentv1.Event{
-			Event: &agentv1.Event_PeerDrift{PeerDrift: &agentv1.PeerDrift{PeerIds: ids}}}}})
+		a.reportDrift(ctx)
 	}
+}
+
+// reportDrift asks the Core to reconcile the peers that drifted, if any.
+func (a *Agent) reportDrift(ctx context.Context) {
+	ids, err := a.Drift(ctx)
+	if err != nil || len(ids) == 0 {
+		return
+	}
+	a.log.Info("peers drifted from the applied state; asking the Core to reconcile", slog.Int("peers", len(ids)))
+	if len(ids) > maxBatch {
+		ids = ids[:maxBatch]
+	}
+	a.trySend(ctx, &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Event{Event: &agentv1.Event{
+		Event: &agentv1.Event_PeerDrift{PeerDrift: &agentv1.PeerDrift{PeerIds: ids}}}}})
 }
 
 // Drift returns the peers whose panel state differs from what was applied:

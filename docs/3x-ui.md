@@ -62,8 +62,15 @@ Core's rules, or its subnets overlap another engine's.
   Agent then sends `XUI_SERVER_NAME` as the Host and TLS name while it
   connects to 127.0.0.1.
 - `appStats.uptime` in `/panel/api/server/status` is **Xray's** uptime. Xray
-  restarts with the panel service, so a later Xray start time means a
-  restart: the Agent then sends `EngineRestarted` and the Core reconciles.
+  restarts with the panel service, and 3x-ui also restarts it to apply a
+  client or inbound change: on an AmneziaWG inbound, adding or deleting a
+  client restarts Xray within 3x-ui's 30-second check (deleting the last
+  client did not). The status holds nothing that tells the two apart.
+  On a later Xray start time the Agent first checks for drift (and
+  reports the peers that differ, so a change by hand is reported as
+  drift), then sends `EngineRestarted`, and the Core reconciles; the
+  reconciliation is idempotent, so the restarts that follow the Agent's
+  own changes cost one reconciliation each and change nothing.
   `restartPanel` in the UI only restarts the web server (SIGHUP) and does not
   touch the data plane, so it is correctly not reported.
 - Traffic: a client's `traffic.up` is what the panel received **from** the

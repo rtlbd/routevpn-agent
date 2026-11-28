@@ -172,7 +172,8 @@ type Status struct {
 	} `json:"xray"`
 	AppStats struct {
 		// Uptime is the Xray process's uptime in seconds (0 when it is not
-		// running). Xray restarts with the panel service.
+		// running). Xray restarts with the panel service and to apply
+		// client and inbound changes.
 		Uptime uint64 `json:"uptime"`
 	} `json:"appStats"`
 }
