@@ -34,7 +34,7 @@ out: to the Core's node gateway and to the panel on loopback.
 |---|---|---|
 | heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics, capability `peers.v1` |
 | stream | always open, reconnects with backoff | receives commands, sends results and events |
-| monitor | 30 s | re-reads the panel; reports `EngineRestarted` |
+| monitor | 30 s | re-reads the panel; when Xray restarted, checks for drift, then reports `EngineRestarted` |
 | handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced |
 | usage | `USAGE_INTERVAL` | `PeerUsage` with per-peer epochs and sequence numbers |
 | drift | `DRIFT_INTERVAL` | `PeerDrift` when 3x-ui differs from what was applied |

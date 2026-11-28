@@ -38,7 +38,8 @@ type View struct {
 	// Engines are the usable engines, by ID.
 	Engines map[string]*Info
 	// XrayUptime is the Xray process's uptime in seconds. Xray restarts
-	// with the panel service, so a later start time means a restart.
+	// with the panel service and when 3x-ui applies a client or inbound
+	// change, so a later start time means one of those.
 	XrayUptime  uint64
 	XrayRunning bool
 }

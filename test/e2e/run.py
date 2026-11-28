@@ -47,9 +47,15 @@ AGENT_BIN = os.environ["AGENT_BIN"]
 XUI_IMAGE = os.environ["XUI_IMAGE"]
 WORK = os.environ["E2E_WORK"]
 CURL = "curlimages/curl:8.17.0"
-NET = "rv-e2e-tun"
-NODE, AGENT, CLIENT, SINK = "rv-e2e-node", "rv-e2e-agent", "rv-e2e-client", "rv-e2e-sink"
-NODE_IP, CLIENT_IP, SINK_IP = "10.250.0.10", "10.250.0.20", "10.250.0.30"
+# Container names and the tunnel network's /24 can be changed so that two
+# runs on one Docker host (one from each repository's CI) do not collide.
+PREFIX = os.environ.get("E2E_PREFIX", "rv-e2e")
+NET_BASE = os.environ.get("E2E_NET", "10.250.0")  # the first three octets
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", PREFIX) or not re.fullmatch(r"10\.\d{1,3}\.\d{1,3}", NET_BASE):
+    raise SystemExit("e2e: E2E_PREFIX must be a short lowercase name and E2E_NET like 10.250.0")
+NET = f"{PREFIX}-tun"
+NODE, AGENT, CLIENT, SINK = f"{PREFIX}-node", f"{PREFIX}-agent", f"{PREFIX}-client", f"{PREFIX}-sink"
+NODE_IP, CLIENT_IP, SINK_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f"{NET_BASE}.30"
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
 AGENT_UID = 64917  # the Agent's user in the test: unused on the host
@@ -180,7 +186,9 @@ def start_panel(name, ip, extra_net=None):
             "--device", "/dev/net/tun", "--entrypoint", "sh", XUI_IMAGE, "-c",
             # Restarted when it exits, like the x-ui systemd service.
             "/usr/local/x-ui/x-ui setting -port 2053 -webBasePath rve2e -listenIP 127.0.0.1 >/dev/null 2>&1; "
-            "trap 'exit 0' TERM; while :; do /usr/local/x-ui/x-ui run & wait $!; sleep 1; done"]
+            # The PID file lets the test signal 3x-ui from inside the container
+            # (host PIDs mean nothing to a CI job in its own PID namespace).
+            "trap 'exit 0' TERM; while :; do /usr/local/x-ui/x-ui run & echo $! > /run/xui.pid; wait $!; sleep 1; done"]
     sh(*args)
     if extra_net:
         sh("docker", "network", "connect", extra_net, name)
@@ -235,13 +243,41 @@ def agent_logs():
     return r.stdout + r.stderr
 
 
+def xray_uptime():
+    s = panel(NODE, "GET", "/panel/api/server/status")
+    return s["appStats"]["uptime"] if s["xray"]["state"] == "running" else 0
+
+
+def settle(node_id, changed_at, what):
+    """Waits until 3x-ui has applied a client change made by changed_at
+    (Unix seconds) and everything it caused is over. 3x-ui restarts Xray to
+    apply a client change within its 30 s check (docs/3x-ui.md); the Agent
+    reports each restart from its 30 s monitor and the Core reconciles. A
+    later step then sees none of that."""
+    wait(f"3x-ui to apply {what}", lambda: time.time() >= changed_at + 35, 60, 1)
+    wait(f"the Agent to see the Xray restart for {what}", lambda: xray_uptime() >= 35, 90, 2)
+    q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status IN ('pending', 'running') "
+         f"AND payload->>'node_id' = '{node_id}'")
+    wait("no reconciliation pending in the Core", lambda: core_sql(q) == "0", 90, 2)
+
+
+def restart_reported(mark, after):
+    """The Agent logged a restart since mark for an Xray started at or after
+    `after` (Unix seconds)."""
+    for line in agent_log_lines()[mark:]:
+        m = re.search(r"xray_started=(\d+)", line)
+        if "engine restarted" in line and m and int(m.group(1)) >= after:
+            return True
+    return False
+
+
 def main():
     os.makedirs(WORK, exist_ok=True)
     step("setup: networks, the node's and the client's 3x-ui, the HTTP sink")
     for c in (AGENT, CLIENT, SINK, NODE):
         sh("docker", "rm", "-f", c, check_rc=False)
     sh("docker", "network", "rm", NET, check_rc=False)
-    sh("docker", "network", "create", "--subnet", "10.250.0.0/24", NET)
+    sh("docker", "network", "create", "--subnet", f"{NET_BASE}.0/24", NET)
     start_panel(NODE, NODE_IP, extra_net=f"{PROJECT}_agents")
     start_panel(CLIENT, CLIENT_IP)
     sh("docker", "rm", "-f", SINK, check_rc=False)
@@ -392,6 +428,9 @@ def main():
     other_pub = keypair()[1]
     panel(NODE, "POST", "/panel/api/clients/add", {"client": {"email": "operator-test", "publicKey": other_pub, "enable": True,
                                                               "allowedIPs": ["10.70.0.200/32"]}, "inboundIds": [inbound["id"]]})
+    # That restarts Xray, which the Agent reports and the Core reconciles:
+    # let it pass, so it cannot repair the deletion below first.
+    settle(node_id, time.time(), "the operator's client")
     # The Core also reconciles every node once per 15-minute bucket (the
     # first soon after it connects). Let this bucket's run finish first, so
     # the repair below comes from the Agent's drift report.
@@ -408,18 +447,23 @@ def main():
     wait("the Agent to report the drift", lambda: any("peers drifted" in l for l in agent_log_lines()[mark:]), 90, 2)
     check(True, "the Agent detected the drift and reported it")
     wait("a reconciliation to restore the client", lambda: email in managed_clients(), 90, 2)
+    restored_at = time.time()
     check(managed_clients()[email]["allowedIPs"] == "10.70.0.2/32,fd70::2/128", "client restored with its addresses")
     wait("the tunnel after the repair", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
     check(True, "tunnel works again")
 
     step("the 3x-ui service restarts: the Agent reports it and the Core reconciles")
+    # The repair restarts Xray too; only the service restart may count here.
+    settle(node_id, restored_at, "the repair")
     tx_before = usage_tx()
     mark = len(agent_log_lines())
     since = core_sql("SELECT clock_timestamp()")
-    pids = [l.split()[0] for l in sh("docker", "top", NODE, "-o", "pid,args").splitlines()[1:] if l.split()[1:] == ["/usr/local/x-ui/x-ui", "run"]]
-    check(len(pids) == 1, "found the 3x-ui process")
-    os.kill(int(pids[0]), 15)
-    wait("the Agent to see the restart", lambda: any("engine restarted" in l for l in agent_log_lines()[mark:]), 120, 2)
+    alive = subprocess.run(["docker", "exec", NODE, "sh", "-c", 'kill -0 "$(cat /run/xui.pid)"'], capture_output=True)
+    check(alive.returncode == 0, "found the 3x-ui process")
+    killed_at = int(time.time())
+    sh("docker", "exec", NODE, "sh", "-c", 'kill -TERM "$(cat /run/xui.pid)"')
+    # The Agent's start time is rounded to seconds (restartSlack in agent.go).
+    wait("the Agent to see the restart", lambda: restart_reported(mark, killed_at - 2), 120, 2)
     check(True, "the Agent detected the 3x-ui restart and reported it")
     q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'engine_restarted' "
          f"AND payload->>'node_id' = '{node_id}' AND created_at >= '{since}'")
@@ -460,6 +504,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except BaseException:
+        # The containers are removed below: show the Agent's log first.
+        r = subprocess.run(["docker", "logs", "--tail", "80", AGENT], capture_output=True, text=True)
+        print(f"\n--- the Agent's last log lines ({AGENT}) ---\n{r.stdout}{r.stderr}", flush=True)
+        raise
     finally:
         if os.environ.get("E2E_KEEP") != "1":
             for c in (AGENT, CLIENT, SINK, NODE):

@@ -24,7 +24,11 @@ python3 -c 'import cryptography' 2>/dev/null || { echo "test-e2e: needs python3 
 docker network inspect "${COMPOSE_PROJECT_NAME}_agents" >/dev/null 2>&1 ||
   { echo "test-e2e: the Core stack ${COMPOSE_PROJECT_NAME} is not running" >&2; exit 1; }
 
-work=$(mktemp -d)
+# The work directory is under the checkout, not in /tmp: the test bind-mounts
+# it into containers, and a CI runner that runs in a container shares only
+# its workspace with the Docker host (at the same path).
+mkdir -p .e2e-work
+work=$(mktemp -d "$PWD/.e2e-work/run.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 chmod 755 "$work"
 CGO_ENABLED=0 go build -trimpath -o "$work/routevpn-agent" ./cmd/routevpn-agent

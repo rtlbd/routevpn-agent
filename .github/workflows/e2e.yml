@@ -1,0 +1,99 @@
+# End-to-end test of the Agent with the real RouteVPN Core (test/e2e): the
+# Core's Compose stack built from routevpn-core, a real 3x-ui v3.10.0 node
+# with the Agent, and a real AmneziaWG client. See docs/testing.md.
+#
+# Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
+# defaults to ["self-hosted","docker-runner"], like routevpn-core's CI.
+#
+# The Core is a private repository. It is read without any key or token:
+# routevpn-core's core-source action copies its files here, and GitHub
+# downloads that repository to run the action. That needs routevpn-core's
+# Settings → Actions → General → Access set to "Accessible from repositories
+# owned by rtlbd" (docs/testing.md#ci). The Core ref is fixed in `uses:`
+# below (GitHub does not expand expressions there).
+
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time: the test's container names and network are fixed per
+# repository (E2E_PREFIX, E2E_NET).
+concurrency:
+  group: agent-e2e
+  cancel-in-progress: false
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  e2e:
+    name: End-to-end with the Core
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    timeout-minutes: 45
+    env:
+      # A project and host ports of its own, so this job cannot collide with
+      # routevpn-core's e2e job or other stacks on the same Docker host.
+      COMPOSE_PROJECT_NAME: rv-agent-e2e-${{ github.run_id }}
+      ROUTEVPN_IMAGE: routevpn-core:agent-e2e-${{ github.run_id }}
+      HTTP_PORT: "28080"
+      POSTGRES_HOST_PORT: "25432"
+      VALKEY_HOST_PORT: "26379"
+      MAILPIT_UI_PORT: "28025"
+      MAILPIT_SMTP_PORT: "21025"
+      NODEGW_PORT: "29443"
+      PROMETHEUS_PORT: "29090"
+      GRAFANA_PORT: "23000"
+      # The test's own containers and network (routevpn-core's agent-e2e job
+      # uses rv-core-e2e and 10.251.0).
+      E2E_PREFIX: rv-agent-e2e
+      E2E_NET: "10.250.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: agent
+          persist-credentials: false
+      - name: The Core
+        # Until routevpn-core's PR that adds core-source is merged, its branch;
+        # then main.
+        uses: rtlbd/routevpn-core/.github/actions/core-source@claude/routevpn-core-backend-9lct3w
+        with:
+          path: core
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: agent/go.mod
+          cache-dependency-path: |
+            agent/go.sum
+            core/go.sum
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Python dependency of the test driver
+        run: python -m pip install --disable-pip-version-check cryptography==50.0.1
+      - name: Core secrets and development PKI (throwaway)
+        working-directory: core
+        run: ./scripts/gen-dev-env.sh
+      - name: Start the Core stack
+        working-directory: core
+        run: docker compose up -d --build --wait --wait-timeout 300
+      - name: End-to-end test
+        working-directory: agent
+        run: CORE_DIR="$GITHUB_WORKSPACE/core" make test-e2e
+      - name: Logs on failure
+        if: failure()
+        run: |
+          docker logs "$E2E_PREFIX-agent" 2>&1 | tail -n 200 || true
+          (cd core && docker compose logs --no-color --tail 200) || true
+      - name: Tear down
+        if: always()
+        run: |
+          for c in agent client sink node; do docker rm -f "$E2E_PREFIX-$c" >/dev/null 2>&1 || true; done
+          docker network rm "$E2E_PREFIX-tun" >/dev/null 2>&1 || true
+          (cd core && docker compose down -v) || true
+          docker rmi "$ROUTEVPN_IMAGE" >/dev/null 2>&1 || true

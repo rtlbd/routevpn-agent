@@ -4,3 +4,4 @@ coverage.out
 *.test
 .proto-sync.tmp
 __pycache__/
+/.e2e-work/

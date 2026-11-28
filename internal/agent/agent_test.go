@@ -348,6 +348,54 @@ func TestMonitorLoop(t *testing.T) {
 	}
 }
 
+// A restart is checked for drift first: a client deleted by hand makes
+// 3x-ui restart Xray, and the Core should hear which peer differs.
+func TestMonitorLoopReportsDriftOnRestart(t *testing.T) {
+	clock := newClock()
+	st := newStore(t)
+	eng := newFakeEngine()
+	uptimes := []uint64{100, 5}
+	n := 0
+	eng.inspect = func() (*engine.View, error) {
+		v := testView()
+		v.XrayUptime = uptimes[n]
+		n++
+		return v, nil
+	}
+	eng.clients = func() (map[string]*engine.Current, error) { return map[string]*engine.Current{uid(2): client(1)}, nil }
+	logs := &logBuffer{}
+	a := newTestAgent(t, agentOpts{eng: eng, st: st, clock: clock, log: newLog(logs)})
+	setApplied(t, st, map[string]string{uid(1): engine.DefaultID, uid(2): engine.DefaultID})
+	send := a.openSend(8)
+	s := &tickingSleep{sleepRecorder: sleepRecorder{rounds: len(uptimes)}, clock: clock}
+	a.sleep = s.sleep
+	a.monitorLoop(context.Background(), nil)
+
+	msgs := drain(send)
+	if len(msgs) != 2 {
+		t.Fatalf("events = %v, want PeerDrift then EngineRestarted", msgs)
+	}
+	if ids := msgs[0].GetEvent().GetPeerDrift().GetPeerIds(); !slices.Equal(ids, []string{uid(1)}) {
+		t.Errorf("first event = %v, want PeerDrift for %s", msgs[0], uid(1))
+	}
+	if msgs[1].GetEvent().GetEngineRestarted() == nil {
+		t.Errorf("second event = %v, want EngineRestarted", msgs[1])
+	}
+	want := "xray_started=" + strconv.FormatInt(t0.Add(60*time.Second).Unix()-5, 10)
+	if logs.Count("engine restarted") != 1 || logs.Count(want) != 1 || logs.Count("peers drifted") != 1 {
+		t.Errorf("logs (want %s):\n%s", want, logs)
+	}
+
+	// No restart: the monitor does not check for drift.
+	uptimes, n = []uint64{65}, 0 // the clock is at +120 s: Xray still started at +55 s
+	s = &tickingSleep{sleepRecorder: sleepRecorder{rounds: 1}, clock: clock}
+	a.sleep = s.sleep
+	a.monitorLoop(context.Background(), nil)
+	if msgs := drain(send); len(msgs) != 0 {
+		t.Errorf("events without a restart: %v", msgs)
+	}
+}
+
 func TestMonitorLoopFirstEpoch(t *testing.T) {
 	clock := newClock()
 	a := newTestAgent(t, agentOpts{clock: clock})

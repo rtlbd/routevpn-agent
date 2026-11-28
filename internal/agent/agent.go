@@ -474,8 +474,11 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 const restartSlack = 5
 
 // observeRestart records v and tells whether the panel's data plane
-// restarted since the last view: Xray started later than before (it
-// restarts with the panel service) or came back up. Comparing start times,
+// restarted since the last view: Xray started later than before or came
+// back up. 3x-ui restarts Xray with its service and also to apply client
+// and inbound changes (within its 30 s check; verified with v3.10.0), the
+// Agent's own included, so a restart is also reported after changes; the
+// Core's reconciliation is idempotent. Comparing start times,
 // not uptimes, also catches a restart while the panel was unreachable for
 // longer than Xray's old uptime. (3x-ui's embedded AmneziaWG interfaces
 // are no signal: one runs only while its inbound has an enabled client.)
@@ -509,7 +512,11 @@ func (a *Agent) monitorLoop(ctx context.Context, _ *gateway.Conn) {
 		epoch := a.counterEpoch
 		a.mu.Unlock()
 		if restarted {
-			a.log.Info("engine restarted; asking the Core to reconcile")
+			a.log.Info("engine restarted; asking the Core to reconcile", slog.Int64("xray_started", start))
+			// Peers may be missing after a restart, and a change by hand
+			// also makes 3x-ui restart Xray: name what differs first, so it
+			// is reported as drift whichever loop sees it.
+			a.reportDrift(ctx)
 			a.trySend(ctx, &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Event{Event: &agentv1.Event{
 				Event: &agentv1.Event_EngineRestarted{EngineRestarted: &agentv1.EngineRestarted{CounterEpoch: epoch}}}}})
 		}

@@ -47,6 +47,23 @@ by default (`runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runne
 set the repository variable `RUNS_ON` (a JSON array) to use other runners.
 Runners need Docker, make, bash, curl, tar and sha256sum; Go is installed by
 `actions/setup-go`. The systemd unit check needs `systemd-analyze` and is
-skipped with a warning without it. Releases (`release.yml`) run on a fresh
-GitHub-hosted VM (`RELEASE_RUNS_ON`, default `["ubuntu-latest"]`), never on
-runners that also run pull-request jobs.
+skipped with a warning without it.
+
+`.github/workflows/e2e.yml` runs `make test-e2e` against the Core on every
+pull request and push to `main`: it takes routevpn-core's files, builds and
+starts its Compose stack with throwaway secrets and its own host ports, and
+runs the test. Runs are serialised (`concurrency: agent-e2e`).
+routevpn-core's `agent-e2e.yml` runs the same test from the Core's side,
+against this repository.
+
+Both repositories are private, and neither job uses a key or a token: each
+repository has a small composite action (`.github/actions/agent-source`
+here, `.github/actions/core-source` in routevpn-core) that copies its files
+into the caller's workspace, and GitHub downloads the repository to run it.
+That needs, once, in **each** of the two repositories:
+
+> Settings → Actions → General → Access → "Accessible from repositories
+> owned by rtlbd"
+
+Without it the job fails at the step that uses the other repository's
+action ("Unable to resolve action" / "repository not found").
