@@ -45,11 +45,12 @@ jobs:
       - run: make proto-check
       - run: make shellcheck
       - name: systemd unit
-        # The binary is not installed on the runner; every other finding fails.
+        # Only findings about this unit count (the runner's own units print
+        # warnings too), and the binary is not installed on the runner.
         run: |
           out=$(systemd-analyze verify --man=no deploy/routevpn-agent.service 2>&1 || true)
           printf '%s\n' "$out"
-          ! printf '%s\n' "$out" | grep -v 'Command /usr/local/bin/routevpn-agent is not executable' | grep -q .
+          ! printf '%s\n' "$out" | grep 'routevpn-agent' | grep -v 'Command /usr/local/bin/routevpn-agent is not executable' | grep -q .
 
   vuln:
     name: govulncheck
