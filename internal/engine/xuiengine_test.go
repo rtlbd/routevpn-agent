@@ -461,7 +461,7 @@ func TestClassify(t *testing.T) {
 		}
 	}
 	for _, in := range []error{xui.ErrNotFound, &xui.APIError{Msg: "x"}, context.Canceled} {
-		if classify(in) != in {
+		if classify(in) != in { //nolint:errorlint // identity: classify must return these errors unchanged
 			t.Errorf("%v changed", in)
 		}
 	}

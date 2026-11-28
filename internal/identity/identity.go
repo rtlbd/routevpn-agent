@@ -111,7 +111,7 @@ func Save(dir string, c *tls.Certificate) error {
 
 // Load reads dir/identity.pem.
 func Load(dir string) (*tls.Certificate, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, identityFile))
+	raw, err := os.ReadFile(filepath.Join(dir, identityFile)) //nolint:gosec // the state directory from the configuration
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +155,7 @@ func SaveNode(dir string, n Node) error {
 
 // LoadNode reads dir/node.json; os.ErrNotExist means not enrolled.
 func LoadNode(dir string) (*Node, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, nodeFile))
+	raw, err := os.ReadFile(filepath.Join(dir, nodeFile)) //nolint:gosec // the state directory from the configuration
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +171,7 @@ func LoadNode(dir string) (*Node, error) {
 
 // LoadRoots reads the RouteVPN root CA bundle (PEM).
 func LoadRoots(path string) (*x509.CertPool, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // the CA file named by the configuration
 	if err != nil {
 		return nil, fmt.Errorf("core CA: %w", err)
 	}
@@ -236,7 +236,7 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	ok = true
-	if d, err := os.Open(dir); err == nil {
+	if d, err := os.Open(dir); err == nil { //nolint:gosec // the directory just written to
 		_ = d.Sync()
 		_ = d.Close()
 	}

@@ -179,7 +179,7 @@ func lastAddr(p netip.Prefix) netip.Addr {
 	host := 32 - p.Bits()
 	v := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
 	v |= (1 << host) - 1
-	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}) //nolint:gosec // byte-wise split of an IPv4 address
 }
 
 // KeyString is the base64 form 3x-ui stores.
@@ -217,7 +217,7 @@ func SameIPs(a, b []netip.Prefix) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if a[i] != b[i] { //nolint:gosec // len(a) == len(b) is checked above
 			return false
 		}
 	}

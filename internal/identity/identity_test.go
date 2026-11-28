@@ -433,7 +433,7 @@ func handshake(t *testing.T, client *tls.Config, server *tls.Config) ([]*x509.Ce
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup

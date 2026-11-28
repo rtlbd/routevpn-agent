@@ -59,9 +59,9 @@ func classify(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, xui.ErrUnavailable), errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return fmt.Errorf("%w: %w", ErrUnavailable, err)
 	case errors.Is(err, xui.ErrUnauthorized):
-		return fmt.Errorf("%w: %v", ErrPrecondition, err)
+		return fmt.Errorf("%w: %w", ErrPrecondition, err)
 	}
 	return err
 }

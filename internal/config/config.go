@@ -60,7 +60,7 @@ var keys = map[string]bool{
 
 // Load reads and validates the file at path.
 func Load(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // the operator's configuration file
 	if err != nil {
 		return nil, fmt.Errorf("config: %w", err)
 	}
@@ -271,7 +271,7 @@ func ReadSecretFile(path string) (string, error) {
 	if fi.Mode().Perm()&0o077 != 0 {
 		return "", fmt.Errorf("%s: readable by other users (mode %o); run: chmod 600 %s", path, fi.Mode().Perm(), path)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // a secret file named by the configuration
 	if err != nil {
 		return "", err
 	}

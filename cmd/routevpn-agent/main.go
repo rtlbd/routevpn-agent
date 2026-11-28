@@ -77,7 +77,7 @@ func main() {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprint(w, `usage: routevpn-agent <command> [--config FILE]
+	_, _ = fmt.Fprint(w, `usage: routevpn-agent <command> [--config FILE]
 
   enroll   enrol this node with a one-time token from the Core
            (--token-file FILE, or the token on standard input)
@@ -119,8 +119,8 @@ func readToken(file string) (string, error) {
 	var raw []byte
 	var err error
 	if file != "" {
-		raw, err = os.ReadFile(file)
-	} else if fd := int(os.Stdin.Fd()); term.IsTerminal(fd) { //nolint:gosec // a file descriptor fits an int
+		raw, err = os.ReadFile(file) //nolint:gosec // the token file the operator named
+	} else if fd := int(os.Stdin.Fd()); term.IsTerminal(fd) {
 		// Typed by a person: do not echo it.
 		fmt.Fprint(os.Stderr, "Enrolment token (input hidden): ")
 		raw, err = term.ReadPassword(fd)
@@ -294,12 +294,14 @@ func check(args []string) error {
 	if err != nil {
 		c.fail("%v", err)
 	} else {
-		d := &net.Dialer{Timeout: 10 * time.Second}
-		conn, err := tls.DialWithDialer(d, "tcp", cfg.CoreAddr, identity.TLSConfig(roots, cfg.CoreServerName, nil))
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		d := &tls.Dialer{NetDialer: &net.Dialer{}, Config: identity.TLSConfig(roots, cfg.CoreServerName, nil)}
+		nc, err := d.DialContext(ctx, "tcp", cfg.CoreAddr)
+		cancel()
 		if err != nil {
 			c.fail("TLS to the node gateway %s: %v", cfg.CoreAddr, err)
 		} else {
-			_ = conn.Close()
+			_ = nc.Close()
 			c.ok("node gateway %s: TLS 1.3, certificate valid for %q", cfg.CoreAddr, cfg.CoreServerName)
 		}
 	}

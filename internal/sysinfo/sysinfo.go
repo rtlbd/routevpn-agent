@@ -45,7 +45,7 @@ func New() *Sampler { return &Sampler{root: "/proc"} }
 // NewAt returns a sampler of another proc root (tests).
 func NewAt(root string) *Sampler { return &Sampler{root: root} }
 
-func (s *Sampler) read(name string) ([]byte, error) { return os.ReadFile(filepath.Join(s.root, name)) }
+func (s *Sampler) read(name string) ([]byte, error) { return os.ReadFile(filepath.Join(s.root, name)) } //nolint:gosec // fixed /proc file names
 
 // Sample reads the metrics. Rates are 0 on the first call. Fields that
 // cannot be read stay 0; the error reports the first failure.

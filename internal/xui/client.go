@@ -108,7 +108,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, form url
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
-		return fmt.Errorf("%w: reading %s: %v", ErrUnavailable, path, err)
+		return fmt.Errorf("%w: reading %s: %w", ErrUnavailable, path, err)
 	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
