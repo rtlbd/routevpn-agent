@@ -515,6 +515,19 @@ func (x *XUI) Reconcile(ctx context.Context, v *View, desired []Peer) (*Outcome,
 			return nil, classify(err)
 		}
 	}
+	if len(dels) > 0 && len(creates) > 0 {
+		// A client 3x-ui did not delete still holds its key and address:
+		// creating a peer with them would merge two devices (ADR-0006).
+		left, _, err := x.Clients(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range dels {
+			if _, still := left[id]; still {
+				return nil, fmt.Errorf("%w: 3x-ui did not remove client %s", ErrUnavailable, Email(id))
+			}
+		}
+	}
 	for i := 0; i < len(creates); i += bulkChunk {
 		chunk := creates[i:min(i+bulkChunk, len(creates))]
 		items := make([]xui.BulkItem, len(chunk))
@@ -558,10 +571,20 @@ func (x *XUI) Reconcile(ctx context.Context, v *View, desired []Peer) (*Outcome,
 		}
 		out.Applied[p.ID] = p.Generation
 	}
+	// A created client that does not read back exactly is deleted again,
+	// as Ensure does: it must not serve with addresses 3x-ui rewrote.
+	var undo []string
 	for _, p := range creates {
 		if _, ok := out.Applied[p.ID]; ok {
 			out.Recreated = append(out.Recreated, p.ID)
 			out.Created++
+		} else if after[p.ID] != nil {
+			undo = append(undo, Email(p.ID))
+		}
+	}
+	for i := 0; i < len(undo); i += bulkChunk {
+		if _, _, err := x.c.BulkDelete(ctx, undo[i:min(i+bulkChunk, len(undo))]); err != nil {
+			return nil, classify(err)
 		}
 	}
 	for _, p := range updates {

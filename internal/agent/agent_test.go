@@ -91,14 +91,13 @@ func TestHeartbeatPolicy(t *testing.T) {
 	dual := testView()
 	dual.Engines[engine.DefaultID].IPv6 = netip.MustParsePrefix("fd00:8::/64")
 	cases := []struct {
-		name       string
-		view       *engine.View
-		err        error
-		status     agentv1.EngineStatus
-		msg        string
-		engine     bool     // the lone default engine, in HeartbeatRequest.engine
-		engines    []string // HeartbeatRequest.engines
-		capEngines bool
+		name    string
+		view    *engine.View
+		err     error
+		status  agentv1.EngineStatus
+		msg     string
+		engine  bool     // the lone default engine, in HeartbeatRequest.engine
+		engines []string // HeartbeatRequest.engines
 	}{
 		{name: "panel unreachable", err: fmt.Errorf("%w: dial tcp: connection refused", engine.ErrUnavailable),
 			status: esDown, msg: "3x-ui unreachable: unavailable: dial tcp: connection refused"},
@@ -122,16 +121,16 @@ func TestHeartbeatPolicy(t *testing.T) {
 			v := multiView("default", "alt")
 			v.XrayRunning = false
 			return v
-		}(), status: esDegraded, engines: []string{"alt", "default"}, capEngines: true},
+		}(), status: esDegraded, engines: []string{"alt", "default"}},
 		{name: "ok, lone default engine", view: testView(), status: esOK, engine: true},
 		{name: "ok, dual stack default engine", view: dual, status: esOK, engine: true},
-		{name: "ok, one engine not called default", view: multiView("alt"), status: esOK, engines: []string{"alt"}, capEngines: true},
+		{name: "ok, one engine not called default", view: multiView("alt"), status: esOK, engines: []string{"alt"}},
 		{name: "ok, extra engine left out", view: func() *engine.View {
 			v := multiView("default", "b-engine")
 			v.Problems = []string{`engine "c" (inbound port 51830) is left out: no public key`, "and another"}
 			return v
 		}(), status: esOK, msg: `engine "c" (inbound port 51830) is left out: no public key (and 1 more)`,
-			engines: []string{"b-engine", "default"}, capEngines: true},
+			engines: []string{"b-engine", "default"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -144,10 +143,10 @@ func TestHeartbeatPolicy(t *testing.T) {
 			if req.GetAgentVersion() != "9.9.9-test" {
 				t.Errorf("agent_version = %q", req.GetAgentVersion())
 			}
-			wantCaps := []string{CapPeers}
-			if c.capEngines {
-				wantCaps = append(wantCaps, CapEngines)
-			}
+			// Fixed whatever the panel's state (the review's finding: a
+			// capability that came and went with the view made the Core
+			// drop non-default engines' peers from reconciliations).
+			wantCaps := []string{CapPeers, CapEngines}
 			if !slices.Equal(req.GetCapabilities(), wantCaps) {
 				t.Errorf("capabilities = %v, want %v", req.GetCapabilities(), wantCaps)
 			}

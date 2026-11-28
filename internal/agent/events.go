@@ -71,51 +71,60 @@ func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 // per-client totals) of peers whose counters changed.
 func (a *Agent) usageLoop(ctx context.Context, _ *gateway.Conn) {
 	for a.sleep(ctx, a.o.Config.UsageInterval) {
-		v, err := a.currentView()
-		if !usable(v, err) {
-			continue
+		a.proc.mu.Lock()
+		a.reportUsageLocked(ctx)
+		a.proc.mu.Unlock()
+	}
+}
+
+// reportUsageLocked reads the counters of the applied peers and sends those
+// that changed. The processor's lock must be held, so no command re-creates
+// a client between the reading and its recording.
+func (a *Agent) reportUsageLocked(ctx context.Context) {
+	v, err := a.currentView()
+	if !usable(v, err) {
+		return
+	}
+	managed, _, err := a.o.Engine.Clients(ctx)
+	if err != nil {
+		a.log.Debug("reading usage failed", slog.String("error", err.Error()))
+		return
+	}
+	applied, err := a.o.Store.AllApplied()
+	if err != nil {
+		a.log.Warn("reading state failed", slog.String("error", err.Error()))
+		return
+	}
+	readings := map[string][2]uint64{}
+	for id, c := range managed {
+		if _, ok := applied[id]; ok { // only peers the Core gave this node
+			readings[id] = [2]uint64{c.Rx, c.Tx}
 		}
-		managed, _, err := a.o.Engine.Clients(ctx)
-		if err != nil {
-			a.log.Debug("reading usage failed", slog.String("error", err.Error()))
-			continue
+	}
+	samples, err := a.o.Store.ObserveUsage(readings)
+	if err != nil {
+		a.log.Warn("recording usage failed", slog.String("error", err.Error()))
+		return
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i].PeerID < samples[j].PeerID })
+	now := ts(a.now())
+	for i := 0; i < len(samples); i += maxBatch {
+		chunk := samples[i:min(i+maxBatch, len(samples))]
+		msg := &agentv1.PeerUsage{}
+		for _, s := range chunk {
+			msg.Samples = append(msg.Samples, &agentv1.PeerUsageSample{PeerId: s.PeerID, RxBytes: s.Rx, TxBytes: s.Tx,
+				Epoch: s.Epoch, Sequence: s.Seq, ObservedAt: now})
 		}
-		applied, err := a.o.Store.AllApplied()
-		if err != nil {
-			a.log.Warn("reading state failed", slog.String("error", err.Error()))
-			continue
-		}
-		readings := map[string][2]uint64{}
-		for id, c := range managed {
-			if _, ok := applied[id]; ok { // only peers the Core gave this node
-				readings[id] = [2]uint64{c.Rx, c.Tx}
+		if !a.trySend(ctx, &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Event{Event: &agentv1.Event{
+			Event: &agentv1.Event_PeerUsage{PeerUsage: msg}}}}) {
+			var ids []string
+			for _, s := range samples[i:] {
+				ids = append(ids, s.PeerID)
 			}
-		}
-		samples, err := a.o.Store.ObserveUsage(readings)
-		if err != nil {
-			a.log.Warn("recording usage failed", slog.String("error", err.Error()))
-			continue
-		}
-		sort.Slice(samples, func(i, j int) bool { return samples[i].PeerID < samples[j].PeerID })
-		now := ts(a.now())
-		for i := 0; i < len(samples); i += maxBatch {
-			chunk := samples[i:min(i+maxBatch, len(samples))]
-			msg := &agentv1.PeerUsage{}
-			for _, s := range chunk {
-				msg.Samples = append(msg.Samples, &agentv1.PeerUsageSample{PeerId: s.PeerID, RxBytes: s.Rx, TxBytes: s.Tx,
-					Epoch: s.Epoch, Sequence: s.Seq, ObservedAt: now})
+			if err := a.o.Store.UnreportUsage(ids); err != nil {
+				a.log.Warn("usage bookkeeping failed", slog.String("error", err.Error()))
 			}
-			if !a.trySend(ctx, &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Event{Event: &agentv1.Event{
-				Event: &agentv1.Event_PeerUsage{PeerUsage: msg}}}}) {
-				var ids []string
-				for _, s := range samples[i:] {
-					ids = append(ids, s.PeerID)
-				}
-				if err := a.o.Store.UnreportUsage(ids); err != nil {
-					a.log.Warn("usage bookkeeping failed", slog.String("error", err.Error()))
-				}
-				break
-			}
+			return
 		}
 	}
 }

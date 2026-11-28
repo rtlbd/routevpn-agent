@@ -67,6 +67,7 @@ type Agent struct {
 	viewAt       time.Time
 	interval     time.Duration
 	renewAfter   time.Time
+	clockOffset  time.Duration                // the Core's clock minus this node's
 	send         chan *agentv1.ConnectRequest // nil while no stream is open
 	activePeers  uint32
 	counterEpoch string
@@ -83,7 +84,8 @@ func New(o Options) *Agent {
 		o.Now = time.Now
 	}
 	a := &Agent{o: o, log: o.Log, now: o.Now, sleep: sleep, interval: 15 * time.Second}
-	a.proc = newProcessor(o.Engine, o.Store, o.Log, o.Now)
+	a.proc = newProcessor(o.Engine, o.Store, o.Log, a.coreNow)
+	a.proc.flush = a.reportUsageLocked
 	return a
 }
 
@@ -178,6 +180,14 @@ func (a *Agent) resendUsage() {
 	}
 }
 
+// coreNow is the Core's time as far as the heartbeats tell.
+func (a *Agent) coreNow() time.Time {
+	a.mu.Lock()
+	off := a.clockOffset
+	a.mu.Unlock()
+	return a.now().Add(off)
+}
+
 // trySend queues an event on the open stream; false when there is none or
 // it is full.
 func (a *Agent) trySend(ctx context.Context, msg *agentv1.ConnectRequest) bool {
@@ -197,12 +207,12 @@ func (a *Agent) trySend(ctx context.Context, msg *agentv1.ConnectRequest) bool {
 	}
 }
 
-func (a *Agent) capabilities(v *engine.View) []string {
-	caps := []string{CapPeers}
-	if v != nil && v.Fatal == "" && needsEngines(v) {
-		caps = append(caps, CapEngines)
-	}
-	return caps
+// capabilities are fixed: this Agent always honours Peer.engine_id. They
+// must not depend on the panel's current state: the Core leaves the peers
+// of non-default engines out of a reconciliation for an Agent without
+// engines.v1, and the Agent would then remove them.
+func (a *Agent) capabilities(*engine.View) []string {
+	return []string{CapPeers, CapEngines}
 }
 
 // needsEngines: one engine called "default" is reported the old way
@@ -332,8 +342,22 @@ func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 		if d := resp.GetHeartbeatInterval().AsDuration(); d >= time.Second && d <= 10*time.Minute {
 			a.interval = d
 		}
+		// The Core answers for the certificate this connection presented;
+		// a time before the current certificate was issued belongs to an
+		// older one (renewed, not yet presented) and is ignored.
 		if t := resp.GetCertificateRenewAfter(); t != nil {
-			a.renewAfter = t.AsTime()
+			if leaf := a.o.Identity.Leaf(); leaf == nil || t.AsTime().After(leaf.NotBefore) {
+				a.renewAfter = t.AsTime()
+			}
+		}
+		if st := resp.GetServerTime(); st != nil {
+			// Command deadlines are the Core's clock; measure the offset
+			// so a node whose clock is wrong still applies commands.
+			off := st.AsTime().Sub(a.now())
+			if d := off - a.clockOffset; (d > 10*time.Second || d < -10*time.Second) && (off > 10*time.Second || off < -10*time.Second) {
+				a.log.Warn("the node's clock differs from the Core's; fix NTP", slog.Duration("offset", off.Round(time.Second)))
+			}
+			a.clockOffset = off
 		}
 		wait = a.interval
 		a.mu.Unlock()
@@ -551,6 +575,11 @@ func (a *Agent) renew(ctx context.Context, conn *gateway.Conn) error {
 	}
 	a.mu.Unlock()
 	a.log.Info("certificate renewed", slog.Time("not_after", cert.Leaf.NotAfter))
+	// Present the new certificate from now on (an open TLS connection
+	// keeps the old one); the stream reconnects on the new connection.
+	if err := conn.Reconnect(); err != nil {
+		a.log.Warn("reconnecting after the renewal failed", slog.String("error", err.Error()))
+	}
 	return nil
 }
 

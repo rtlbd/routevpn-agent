@@ -44,8 +44,19 @@ type processor struct {
 	log *slog.Logger
 	now func() time.Time
 
-	mu    sync.Mutex // serialises commands (one stream at a time, but be safe)
+	// mu serialises commands and usage readings: a reading taken before a
+	// client is re-created must not be recorded in the new usage epoch.
+	mu    sync.Mutex
 	cache map[string]cached
+	// flush reports current usage; it runs (with mu held) before a command
+	// that can remove or re-create clients, whose counters would be lost.
+	flush func(context.Context)
+}
+
+func (p *processor) flushUsage(ctx context.Context) {
+	if p.flush != nil {
+		p.flush(ctx)
+	}
 }
 
 func newProcessor(eng Engine, st *store.Store, log *slog.Logger, now func() time.Time) *processor {
@@ -193,6 +204,9 @@ func (p *processor) ensure(ctx context.Context, id string, view *engine.View, pp
 	if peer.Generation < current {
 		return ok(current)
 	}
+	if applied != nil {
+		p.flushUsage(ctx) // a changed peer may be moved: delete and re-create
+	}
 	created, err := p.eng.Ensure(ctx, view, peer)
 	if created {
 		// The client's traffic counters restart from zero.
@@ -220,6 +234,7 @@ func (p *processor) revoke(ctx context.Context, id string, r *agentv1.RevokePeer
 	if r.GetGeneration() == 0 {
 		return failure(id, fmt.Errorf("%w: generation must be at least 1", engine.ErrInvalid))
 	}
+	p.flushUsage(ctx)
 	removed, err := p.eng.Remove(ctx, peerID)
 	if err != nil {
 		p.log.Warn("RevokePeer failed", slog.String("peer_id", peerID), slog.String("error", err.Error()))
@@ -253,6 +268,7 @@ func (p *processor) reconcile(ctx context.Context, id string, view *engine.View,
 		}
 		desired = append(desired, peer)
 	}
+	p.flushUsage(ctx)
 	out, err := p.eng.Reconcile(ctx, view, desired)
 	if err != nil {
 		p.log.Warn("Reconcile failed", slog.String("snapshot_id", r.GetSnapshotId()), slog.String("error", err.Error()))

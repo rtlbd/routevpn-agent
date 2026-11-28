@@ -1064,6 +1064,41 @@ func TestReconcileReadBack(t *testing.T) {
 			t.Fatalf("%+v", out)
 		}
 	})
+	t.Run("a client created with rewritten addresses is deleted again", func(t *testing.T) {
+		f, x, v := twoEngines(t)
+		bad := mustPeer(t, 1, "default", "10.8.1.2/32")
+		f.onAdd = func(c *fakeClient) { c.AllowedIPs = []string{"10.8.1.99/32"} }
+		out, err := x.Reconcile(ctx, v, []Peer{bad})
+		if err != nil || !errors.Is(out.Failed[bad.ID], ErrPrecondition) {
+			t.Fatalf("%+v %v", out, err)
+		}
+		f.mu.Lock()
+		_, left := f.clients[Email(bad.ID)]
+		f.mu.Unlock()
+		if left {
+			t.Fatal("the wrongly stored client was left serving")
+		}
+	})
+	t.Run("nothing is created while a deleted client is still there", func(t *testing.T) {
+		f, x, v := twoEngines(t)
+		gone := mustPeer(t, 1, "default", "10.8.1.2/32")
+		f.putPeer(gone, defInbound)
+		f.keepOnBulkDel[Email(gone.ID)] = true
+		// A new peer with the same key: created before the old client is
+		// really gone, 3x-ui would merge the two devices.
+		fresh := mustPeer(t, 2, "default", "10.8.1.3/32")
+		fresh.PublicKey = gone.PublicKey
+		out, err := x.Reconcile(ctx, v, []Peer{fresh})
+		if err == nil || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "did not remove client "+Email(gone.ID)) {
+			t.Fatalf("%+v %v", out, err)
+		}
+		f.mu.Lock()
+		_, created := f.clients[Email(fresh.ID)]
+		f.mu.Unlock()
+		if created {
+			t.Fatal("a client was created while its key was still held")
+		}
+	})
 	t.Run("stored without an inbound", func(t *testing.T) {
 		f, x, v := twoEngines(t)
 		p := mustPeer(t, 1, "default", "10.8.1.2/32")

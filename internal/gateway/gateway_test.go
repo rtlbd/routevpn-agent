@@ -432,6 +432,45 @@ func TestRenewedIdentityUsedOnNextConnection(t *testing.T) {
 	}
 }
 
+// The same Conn keeps presenting the old certificate (TLS is not
+// renegotiated) until Reconnect.
+func TestReconnectPresentsTheRenewedCertificate(t *testing.T) {
+	s := start(t, newCA(t, "root"), nil)
+	id := enrol(t, s)
+	oldSerial := id.Leaf().SerialNumber.String()
+	c := dial(t, s, s.ca.pool, serverName, id)
+	last := func() string {
+		if _, err := c.Heartbeat(context.Background(), hbReq()); err != nil {
+			t.Fatal(err)
+		}
+		calls := s.Calls()
+		return calls[len(calls)-1].serial
+	}
+	if got := last(); got != oldSerial {
+		t.Fatalf("presented %s, want %s", got, oldSerial)
+	}
+	key, _ := identity.NewKey()
+	csr, _ := identity.CSR(key)
+	resp, err := c.Renew(context.Background(), csr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := identity.Build(key, resp.GetCertificate().GetCertificateDer(), resp.GetCertificate().GetChainDer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id.Set(cert)
+	if got := last(); got != oldSerial {
+		t.Fatalf("before Reconnect the open connection presented %s; the test premise is wrong", got)
+	}
+	if err := c.Reconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if got := last(); got != cert.Leaf.SerialNumber.String() {
+		t.Fatalf("after Reconnect presented %s, want the renewed %s", got, cert.Leaf.SerialNumber)
+	}
+}
+
 func TestServerVerified(t *testing.T) {
 	s := start(t, newCA(t, "root"), nil)
 	cases := map[string]*gateway.Conn{

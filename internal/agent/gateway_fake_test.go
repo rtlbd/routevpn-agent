@@ -367,4 +367,4 @@ func (f *fakeClient) Connect(context.Context, ...grpc.CallOption) (agentv1.Agent
 	return f.connect()
 }
 
-func fakeConn(c *fakeClient) *gateway.Conn { return &gateway.Conn{Client: c} }
+func fakeConn(c *fakeClient) *gateway.Conn { return gateway.FromClient(c) }
