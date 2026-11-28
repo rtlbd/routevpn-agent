@@ -34,15 +34,29 @@ sleep 3
   sed -n 's/^apiToken: //p' > "$work/token")
 [ -s "$work/token" ] || { echo "test-xui: no API token" >&2; exit 1; }
 
+# in_panel runs a test binary in a container that shares the panel's network
+# namespace. Files are copied in with docker cp rather than bind-mounted:
+# on a runner that itself runs in a container, a bind-mounted path would be
+# looked up on the Docker host, where it does not exist.
+in_panel() {
+  bin=$1; shift
+  rm -rf "$work/in" && mkdir -m 700 "$work/in"
+  cp "$work/$bin" "$work/token" "$work/in/"
+  cid=$(docker create --network "container:$name" -e XUI_TEST_URL=http://127.0.0.1:2053/rvtest \
+    -e XUI_TEST_TOKEN_FILE=/w/token -e XUI_TEST_LARGE="${XUI_TEST_LARGE:-}" debian:13-slim "/w/$bin" "$@")
+  docker cp "$work/in" "$cid:/w" >/dev/null
+  rc=0
+  docker start -a "$cid" || rc=$?
+  docker rm -f "$cid" >/dev/null 2>&1 || true
+  return "$rc"
+}
+
 # The subscription server listens on all interfaces by default; the Agent
 # refuses such a panel. Turn it off through the settings API, then restart.
 CGO_ENABLED=0 go test -c -tags xui -o "$work/settings.test" ./test/xui
-docker run --rm --network "container:$name" -v "$work:/w:ro" -e XUI_TEST_URL=http://127.0.0.1:2053/rvtest \
-  -e XUI_TEST_TOKEN_FILE=/w/token debian:13-slim /w/settings.test -test.run TestPrepare >/dev/null
+in_panel settings.test -test.run TestPrepare >/dev/null
 docker restart "$name" >/dev/null
 sleep 6
 
 CGO_ENABLED=0 go test -c -tags xui -o "$work/engine.test" ./internal/engine
-docker run --rm --network "container:$name" -v "$work:/w:ro" -e XUI_TEST_URL=http://127.0.0.1:2053/rvtest \
-  -e XUI_TEST_TOKEN_FILE=/w/token -e XUI_TEST_LARGE="${XUI_TEST_LARGE:-}" debian:13-slim \
-  /w/engine.test -test.v -test.count=1 -test.run "${XUI_TEST_RUN:-TestRealPanel}"
+in_panel engine.test -test.v -test.count=1 -test.run "${XUI_TEST_RUN:-TestRealPanel}"
