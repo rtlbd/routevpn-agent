@@ -14,6 +14,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/engine"
 	"github.com/rtlbd/routevpn-agent/internal/gateway"
 	"github.com/rtlbd/routevpn-agent/internal/identity"
+	"github.com/rtlbd/routevpn-agent/internal/store"
 	"github.com/rtlbd/routevpn-agent/internal/sysinfo"
 )
 
@@ -234,6 +235,16 @@ func TestRenewalUsedForNextConnection(t *testing.T) {
 		t.Fatalf("saved identity: %v", err)
 	}
 
+	// The same connection presents the new certificate at once: the Agent
+	// reconnected (an open TLS connection keeps the old one, and the Core
+	// answers heartbeats for the presented certificate).
+	if _, err := conn1.Heartbeat(context.Background(), f.a.heartbeatRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if hbs := f.gw.Heartbeats(); hbs[len(hbs)-1].serial != serialOf(cur) {
+		t.Errorf("after the renewal the connection still presented %s, want %s", hbs[len(hbs)-1].serial, serialOf(cur))
+	}
+
 	// The next connection presents the new certificate.
 	conn2, err := f.a.o.Dial()
 	if err != nil {
@@ -273,4 +284,35 @@ func TestRefusedCertificate(t *testing.T) {
 	if len(f.gw.Heartbeats()) != 0 {
 		t.Error("a refused heartbeat reached the handler")
 	}
+}
+
+// Usage queued on a stream that broke is sent again on the next one: each
+// new stream marks every applied peer's reading unreported.
+func TestNewStreamResendsUsage(t *testing.T) {
+	f := newGWFixture(t)
+	st := f.a.o.Store
+	if err := st.SetApplied(peerA, store.Applied{Generation: 1, Engine: engine.DefaultID}); err != nil {
+		t.Fatal(err)
+	}
+	reading := map[string][2]uint64{peerA: {10, 20}}
+	if s, err := st.ObserveUsage(reading); err != nil || len(s) != 1 {
+		t.Fatalf("%v %v", s, err)
+	}
+	conn := f.gw.dial(t, f.id)
+	f.a.sleep = (&fastSleep{}).sleep
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		f.a.streamLoop(ctx, conn)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	f.gw.nextSession(t)
+	waitUntil(t, "the reading to be due again", func() bool {
+		s, err := st.ObserveUsage(reading)
+		return err == nil && len(s) == 1
+	})
 }
