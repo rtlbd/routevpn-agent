@@ -47,9 +47,15 @@ AGENT_BIN = os.environ["AGENT_BIN"]
 XUI_IMAGE = os.environ["XUI_IMAGE"]
 WORK = os.environ["E2E_WORK"]
 CURL = "curlimages/curl:8.17.0"
-NET = "rv-e2e-tun"
-NODE, AGENT, CLIENT, SINK = "rv-e2e-node", "rv-e2e-agent", "rv-e2e-client", "rv-e2e-sink"
-NODE_IP, CLIENT_IP, SINK_IP = "10.250.0.10", "10.250.0.20", "10.250.0.30"
+# Container names and the tunnel network's /24 can be changed so that two
+# runs on one Docker host (one from each repository's CI) do not collide.
+PREFIX = os.environ.get("E2E_PREFIX", "rv-e2e")
+NET_BASE = os.environ.get("E2E_NET", "10.250.0")  # the first three octets
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", PREFIX) or not re.fullmatch(r"10\.\d{1,3}\.\d{1,3}", NET_BASE):
+    raise SystemExit("e2e: E2E_PREFIX must be a short lowercase name and E2E_NET like 10.250.0")
+NET = f"{PREFIX}-tun"
+NODE, AGENT, CLIENT, SINK = f"{PREFIX}-node", f"{PREFIX}-agent", f"{PREFIX}-client", f"{PREFIX}-sink"
+NODE_IP, CLIENT_IP, SINK_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f"{NET_BASE}.30"
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
 AGENT_UID = 64917  # the Agent's user in the test: unused on the host
@@ -241,7 +247,7 @@ def main():
     for c in (AGENT, CLIENT, SINK, NODE):
         sh("docker", "rm", "-f", c, check_rc=False)
     sh("docker", "network", "rm", NET, check_rc=False)
-    sh("docker", "network", "create", "--subnet", "10.250.0.0/24", NET)
+    sh("docker", "network", "create", "--subnet", f"{NET_BASE}.0/24", NET)
     start_panel(NODE, NODE_IP, extra_net=f"{PROJECT}_agents")
     start_panel(CLIENT, CLIENT_IP)
     sh("docker", "rm", "-f", SINK, check_rc=False)
