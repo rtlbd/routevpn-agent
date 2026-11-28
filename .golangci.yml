@@ -1,0 +1,49 @@
+# golangci-lint v2 configuration. Run: make golangci-lint
+# Complements `go vet` and staticcheck (run in ci.yml).
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - errcheck       # unchecked errors (the project forbids silently ignored errors)
+    - errorlint      # errors.Is/As instead of == and type assertions; %w wrapping
+    - govet
+    - ineffassign
+    - unused
+    - gosec          # security issues
+    - bodyclose      # unclosed HTTP response bodies
+    - noctx          # HTTP requests without context
+    - misspell
+    - nolintlint     # require explanations for //nolint
+    - copyloopvar
+    - exhaustive     # missing enum cases in switch
+    # contextcheck is intentionally disabled: it reports false positives for
+    # closures in HTTP middleware that do pass r.Context(), and for
+    # constructors such as server.Listen that bind a socket and return at once.
+  settings:
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    gosec:
+      excludes: []
+  exclusions:
+    generated: lax
+    rules:
+      # Test code may use weaker randomness, simple file permissions, etc.
+      - path: _test\.go
+        linters: [gosec, noctx, bodyclose]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/rtlbd/routevpn-agent

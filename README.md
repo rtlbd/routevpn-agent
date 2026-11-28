@@ -1,1 +1,48 @@
-# routevpn-agent
+# RouteVPN Agent
+
+The node agent of [RouteVPN](https://github.com/rtlbd/routevpn-core): it
+connects a server running **3x-ui v3.10.0** with AmneziaWG to the RouteVPN
+Core. The Core decides which customer devices may connect; the Agent creates
+and removes their clients in 3x-ui, reports health, handshakes and traffic,
+and repairs drift. One static binary, systemd, no Docker, no open ports.
+
+## Quick start
+
+On the Core: create the node, set its IP pools and issue an enrolment token
+([docs/install.md](docs/install.md#1-on-the-core-the-operator)).
+
+On the node (3x-ui v3.10.0 with an AmneziaWG inbound), from a release
+directory:
+
+```sh
+sudo ./install.sh --core core.example.com:9443 --ca-file root.crt --secure-panel
+```
+
+Paste the enrolment token when asked. Then:
+
+```sh
+sudo -u routevpn-agent routevpn-agent status
+journalctl -u routevpn-agent -f
+```
+
+The Agent refuses to touch a panel that is not safe and says why
+(`routevpn-agent check`).
+
+## Docs
+
+- [install.md](docs/install.md) — install, upgrade, uninstall, re-enrol
+- [configuration.md](docs/configuration.md) — `agent.conf` and files
+- [3x-ui.md](docs/3x-ui.md) — what is checked and what 3x-ui behaviour is relied on
+- [architecture.md](docs/architecture.md) — loops, commands, health
+- [security.md](docs/security.md) — trust, secrets, hardening, residual risks
+- [testing.md](docs/testing.md) — unit, real-3x-ui and end-to-end tests
+- [phase-9-report.md](docs/phase-9-report.md) — what was built and verified, and the limits
+
+## Development
+
+```sh
+make help        # targets
+make test        # unit tests (race)
+make test-xui    # against a real 3x-ui v3.10.0 (Docker)
+make test-e2e    # with a running Core (docs/testing.md)
+```

@@ -1,0 +1,99 @@
+# Checks on every pull request and push to main: formatting, vet,
+# staticcheck, golangci-lint, govulncheck, go.mod tidiness, generated code,
+# shellcheck, unit tests with the race detector, and the integration tests
+# against the official 3x-ui v3.10.0 release (downloaded, sha256-checked).
+#
+# Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
+# defaults to ["self-hosted","docker-runner"], like routevpn-core's CI. The
+# runners need Docker, make, bash, curl, tar and sha256sum (docs/testing.md).
+# No secrets are used.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # GOTOOLCHAIN stays "auto" so the `toolchain` directive in go.mod is used.
+  GOFLAGS: -mod=readonly
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: make fmt-check
+      - run: make vet
+      - run: make staticcheck
+      - run: make golangci-lint
+      - run: make tidy-check
+      - run: make proto-check
+      - run: make shellcheck
+      - name: systemd unit
+        # Only findings about this unit count (the runner's own units print
+        # warnings too), and the binary is not installed on the runner.
+        run: |
+          if ! command -v systemd-analyze >/dev/null; then
+            echo "::warning::systemd-analyze is not installed on this runner: the unit was not verified"
+            exit 0
+          fi
+          out=$(systemd-analyze verify --man=no deploy/routevpn-agent.service 2>&1 || true)
+          printf '%s\n' "$out"
+          ! printf '%s\n' "$out" | grep 'routevpn-agent' | grep -v 'Command /usr/local/bin/routevpn-agent is not executable' | grep -q .
+
+  vuln:
+    name: govulncheck
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: make vuln
+
+  test:
+    name: Unit tests (race detector)
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out | tail -n 1
+
+  xui:
+    name: Integration tests (real 3x-ui v3.10.0)
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - run: make test-xui

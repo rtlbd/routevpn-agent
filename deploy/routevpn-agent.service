@@ -1,0 +1,46 @@
+[Unit]
+Description=RouteVPN Agent (manages the local 3x-ui panel for the RouteVPN Core)
+Documentation=https://github.com/rtlbd/routevpn-agent/blob/main/docs/install.md
+After=network-online.target x-ui.service
+Wants=network-online.target
+# Keep retrying: the Agent waits for the Core and the panel by itself.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=routevpn-agent
+Group=routevpn-agent
+ExecStart=/usr/local/bin/routevpn-agent run --config /etc/routevpn-agent/agent.conf
+Restart=always
+RestartSec=5
+
+# The Agent needs only its state directory and the network.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/routevpn-agent
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

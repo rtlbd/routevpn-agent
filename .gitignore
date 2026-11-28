@@ -1,0 +1,6 @@
+/bin/
+/dist/
+coverage.out
+*.test
+.proto-sync.tmp
+__pycache__/

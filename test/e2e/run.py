@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""End-to-end test: the real Agent with the real RouteVPN Core and a real
+3x-ui v3.10.0 node, and a real AmneziaWG client (a second 3x-ui).
+
+    test/e2e/run.sh          (sets up the environment and runs this)
+
+Topology (Docker):
+  rv-e2e-node    3x-ui (the VPN node), panel on loopback; networks: the
+                 tunnel network (10.250.0.10) and the Core's agents network
+  rv-e2e-agent   routevpn-agent in the node's network namespace (as on a
+                 real node), talking to the panel on 127.0.0.1
+  rv-e2e-client  3x-ui with an AmneziaWG outbound: the customer's device
+  rv-e2e-sink    an HTTP server (10.250.0.30) reached through the tunnel
+
+Steps: enrol the node with a token from the Core's admin API; a verified
+customer with a subscription connects a device; the Agent creates the peer
+in 3x-ui; the client handshakes and moves data through the tunnel; the Core
+records the session and the usage; drift (a client deleted by hand) and a
+3x-ui restart are repaired by reconciliation; disconnecting removes the
+peer. Nothing here is mocked.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+API = os.environ["E2E_API"]            # the Core API through Nginx, e.g. http://127.0.0.1:18080
+MAILPIT = os.environ["E2E_MAILPIT"]    # e.g. http://127.0.0.1:18025
+PROJECT = os.environ["COMPOSE_PROJECT_NAME"]
+CORE_DIR = os.environ["CORE_DIR"]
+AGENT_BIN = os.environ["AGENT_BIN"]
+XUI_IMAGE = os.environ["XUI_IMAGE"]
+WORK = os.environ["E2E_WORK"]
+CURL = "curlimages/curl:8.17.0"
+NET = "rv-e2e-tun"
+NODE, AGENT, CLIENT, SINK = "rv-e2e-node", "rv-e2e-agent", "rv-e2e-client", "rv-e2e-sink"
+NODE_IP, CLIENT_IP, SINK_IP = "10.250.0.10", "10.250.0.20", "10.250.0.30"
+V4, V6 = "10.70.0.0/24", "fd70::/120"
+PANEL = "http://127.0.0.1:2053/rve2e"
+AGENT_UID = 64917  # the Agent's user in the test: unused on the host
+
+results = []
+
+
+def step(name):
+    print(f"\n== {name}", flush=True)
+
+
+def check(cond, what):
+    results.append((what, bool(cond)))
+    print(f"  {'ok  ' if cond else 'FAIL'} {what}", flush=True)
+    if not cond:
+        raise SystemExit(f"e2e: failed: {what}")
+
+
+def sh(*args, input=None, check_rc=True, cwd=None):
+    r = subprocess.run(args, input=input, capture_output=True, text=True, cwd=cwd)
+    if check_rc and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(args[:4])}...: {(r.stderr or r.stdout).strip()[-400:]}")
+    return r.stdout
+
+
+def wait(what, fn, timeout=90, every=1.0):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as e:  # noqa: BLE001 - retried until the timeout
+            last = e
+        time.sleep(every)
+    raise SystemExit(f"e2e: timed out waiting for {what} (last: {last})")
+
+
+# --- Core API -----------------------------------------------------------------
+
+def api(method, path, token=None, body=None, ok=(200, 201, 204)):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(), e.code
+    doc = json.loads(raw) if raw else {}
+    if status not in ok:
+        raise RuntimeError(f"{method} {path}: HTTP {status}: {raw[:300]!r}")
+    return doc.get("data", doc)
+
+
+def totp(secret, at=None):
+    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
+    msg = struct.pack(">Q", int((at or time.time()) // 30))
+    h = hmac.new(key, msg, hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def admin_session():
+    email = f"e2e-agent-admin-{secrets.token_hex(3)}@example.com"
+    password = secrets.token_hex(16)
+    env = dict(os.environ)
+    subprocess.run(["docker", "compose", "run", "--rm", "-T", "admin", "create-superadmin", "--email", email],
+                   input=password, text=True, capture_output=True, cwd=CORE_DIR, env=env, check=True)
+    login = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
+    access = login["tokens"]["access_token"]
+    secret = api("POST", "/api/v1/profile/2fa/setup", access)["secret"]
+    api("POST", "/api/v1/profile/2fa/enable", access, {"password": password, "code": totp(secret)})
+    return access
+
+
+def mail_token(addr):
+    def find():
+        q = urllib.parse.quote("to:" + addr)
+        with urllib.request.urlopen(f"{MAILPIT}/api/v1/search?query={q}", timeout=5) as r:
+            for m in json.load(r).get("messages") or []:
+                with urllib.request.urlopen(f"{MAILPIT}/api/v1/message/{m['ID']}", timeout=5) as r2:
+                    g = re.search(r"token=([A-Za-z0-9_-]{43})", json.load(r2)["Text"])
+                    if g:
+                        return g.group(1)
+        return None
+    return wait("the verification e-mail", find, 60, 0.5)
+
+
+def customer():
+    email = f"e2e-agent-cust-{secrets.token_hex(4)}@example.com"
+    password = secrets.token_urlsafe(18)
+    api("POST", "/api/v1/auth/register", body={"email": email, "password": password}, ok=(202,))
+    api("POST", "/api/v1/auth/verify-email", body={"token": mail_token(email)}, ok=(204,))
+    login = api("POST", "/api/v1/auth/login", body={"email": email, "password": password})
+    token = login["tokens"]["access_token"]
+    return token, api("GET", "/api/v1/profile", token)["id"]
+
+
+# --- 3x-ui panels (on loopback inside their containers) -----------------------
+
+def panel(container, method, path, body=None, form=None):
+    """Calls a panel from a curl container in its network namespace. The
+    token is passed in a header file, never on a command line."""
+    args = ["docker", "run", "--rm", "-i", "-u", "0", "--network", f"container:{container}", "-v", f"{WORK}:/w:ro", CURL,
+            "-sS", "--max-time", "20", "-X", method, "-H", f"@/w/{container}.hdr"]
+    if body is not None:
+        args += ["-H", "Content-Type: application/json", "--data-binary", "@-"]
+        out = sh(*args, PANEL + path, input=json.dumps(body))
+    elif form is not None:
+        args += ["--data-urlencode", "xraySetting@-"]
+        out = sh(*args, PANEL + path, input=form)
+    else:
+        out = sh(*args, PANEL + path)
+    doc = json.loads(out)
+    if not doc.get("success"):
+        raise RuntimeError(f"{container} {path}: {doc.get('msg')}")
+    return doc.get("obj")
+
+
+def start_panel(name, ip, extra_net=None):
+    sh("docker", "rm", "-f", name, check_rc=False)
+    args = ["docker", "run", "-d", "--name", name, "--network", NET, "--ip", ip, "--cap-add", "NET_ADMIN",
+            "--device", "/dev/net/tun", "--entrypoint", "sh", XUI_IMAGE, "-c",
+            # Restarted when it exits, like the x-ui systemd service.
+            "/usr/local/x-ui/x-ui setting -port 2053 -webBasePath rve2e -listenIP 127.0.0.1 >/dev/null 2>&1; "
+            "trap 'exit 0' TERM; while :; do /usr/local/x-ui/x-ui run & wait $!; sleep 1; done"]
+    sh(*args)
+    if extra_net:
+        sh("docker", "network", "connect", extra_net, name)
+    wait(f"{name}'s panel", lambda: sh("docker", "exec", name, "/usr/local/x-ui/x-ui", "setting", "-show", check_rc=False), 30)
+    time.sleep(3)
+    tok = sh("docker", "exec", name, "/usr/local/x-ui/x-ui", "setting", "-getApiToken", "-tokenName", "e2e", "-tokenScope", "admin")
+    tok = re.search(r"apiToken: (\S+)", tok).group(1)
+    old = os.umask(0o077)
+    try:
+        with open(os.path.join(WORK, f"{name}.hdr"), "w") as f:
+            f.write(f"Authorization: Bearer {tok}\n")
+        with open(os.path.join(WORK, f"{name}.token"), "w") as f:
+            f.write(tok + "\n")
+    finally:
+        os.umask(old)
+    s = wait(f"{name}'s API", lambda: panel(name, "POST", "/panel/api/setting/all"), 30)
+    s["subEnable"] = False
+    panel(name, "POST", "/panel/api/setting/update", s)
+    sh("docker", "restart", name)
+    wait(f"{name} after restart", lambda: panel(name, "GET", "/panel/api/server/status"), 30)
+
+
+def keypair():
+    k = X25519PrivateKey.generate()
+    priv = k.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    pub = k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return base64.b64encode(priv).decode(), base64.b64encode(pub).decode()
+
+
+def via_tunnel(path, max_time=10):
+    return subprocess.run(["docker", "run", "--rm", "-u", "0", "--network", f"container:{CLIENT}", CURL, "-s", "--max-time", str(max_time),
+                           "--socks5", "127.0.0.1:1080", "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
+                           f"http://{SINK_IP}:8000/{path}"], capture_output=True, text=True).stdout.strip()
+
+
+def managed_clients():
+    return {c["email"]: c for c in panel(NODE, "GET", "/panel/api/clients/list") or [] if c["email"].startswith("rv-")}
+
+
+def agent_log_lines():
+    return agent_logs().splitlines()
+
+
+def core_sql(q):
+    """Reads the Core's database (test only: to tell which reconciliation ran)."""
+    return sh("docker", "compose", "exec", "-T", "postgres", "sh", "-c",
+              'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "$0"', q, cwd=CORE_DIR).strip()
+
+
+def agent_logs():
+    r = subprocess.run(["docker", "logs", AGENT], capture_output=True, text=True)
+    return r.stdout + r.stderr
+
+
+def main():
+    os.makedirs(WORK, exist_ok=True)
+    step("setup: networks, the node's and the client's 3x-ui, the HTTP sink")
+    for c in (AGENT, CLIENT, SINK, NODE):
+        sh("docker", "rm", "-f", c, check_rc=False)
+    sh("docker", "network", "rm", NET, check_rc=False)
+    sh("docker", "network", "create", "--subnet", "10.250.0.0/24", NET)
+    start_panel(NODE, NODE_IP, extra_net=f"{PROJECT}_agents")
+    start_panel(CLIENT, CLIENT_IP)
+    sh("docker", "rm", "-f", SINK, check_rc=False)
+    os.makedirs(os.path.join(WORK, "www"), exist_ok=True)
+    blob = os.urandom(2 * 1024 * 1024)
+    with open(os.path.join(WORK, "www", "blob"), "wb") as f:
+        f.write(blob)
+    with open(os.path.join(WORK, "www", "hello.txt"), "w") as f:
+        f.write("hello\n")
+    sh("docker", "run", "-d", "--name", SINK, "--network", NET, "--ip", SINK_IP, "-v", f"{WORK}/www:/www:ro",
+       "python:3.13-alpine", "python", "-m", "http.server", "8000", "-d", "/www")
+    inbound = panel(NODE, "POST", "/panel/api/inbounds/add", {
+        "enable": True, "remark": "routevpn", "listen": "", "port": 51820, "protocol": "amneziawg",
+        "settings": {"server": {"subnetIp": "10.70.0.0", "subnetCidr": 24, "ipv6Enabled": True, "ipv6Subnet": V6,
+                                "jc": 4, "jmin": 40, "jmax": 70, "s1": 20, "s2": 30, "s3": 0, "s4": 0,
+                                "h1": "1000", "h2": "2000", "h3": "3000", "h4": "4000", "primaryDns": "1.1.1.1", "secondaryDns": "",
+                                "randomTrailers": False, "disableCookies": False}, "clients": []}})
+    server_pub = inbound["settings"]["server"]["publicKey"]
+    # Test only: let tunnel traffic reach the sink (the default template
+    # blocks private destinations).
+    tpl = json.loads(panel(NODE, "POST", "/panel/api/xray/"))["xraySetting"]
+    tpl["routing"]["rules"].insert(1, {"type": "field", "ip": [SINK_IP + "/32"], "outboundTag": "direct"})
+    for o in tpl["outbounds"]:
+        if o.get("tag") == "direct" and "finalRules" in o.get("settings", {}):
+            o["settings"]["finalRules"].insert(0, {"action": "allow", "ip": [SINK_IP + "/32"]})
+    panel(NODE, "POST", "/panel/api/xray/update", form=json.dumps(tpl))
+
+    step("Core: superadmin, node, IP pools, enrolment token")
+    admin = admin_session()
+    region = "sg-e2e" + secrets.token_hex(3)
+    node = api("POST", "/api/v1/admin/nodes", admin, {"name": "agent-" + region, "country_code": "SG", "city": "Singapore",
+               "region_code": region, "public_host": NODE_IP, "vpn_port": 51820, "max_peers": 100, "bandwidth_mbps": 1000})
+    node_id = node["id"]
+    api("PUT", f"/api/v1/admin/nodes/{node_id}/engines/default/ip-pools/ipv4", admin, {"cidr": V4})
+    api("PUT", f"/api/v1/admin/nodes/{node_id}/engines/default/ip-pools/ipv6", admin, {"cidr": V6})
+    token = api("POST", f"/api/v1/admin/nodes/{node_id}/enrolment-token", admin)["token"]
+
+    step("Agent: check, enrol, run")
+    cfgdir = os.path.join(WORK, "agent")
+    # Secrets stay readable by the Agent's user only (a dedicated, unused
+    # uid, not a shared one like nobody).
+    old = os.umask(0o077)
+    try:
+        os.makedirs(os.path.join(cfgdir, "state"), exist_ok=True)
+        os.chmod(cfgdir, 0o700)
+        shutil.copy(os.path.join(CORE_DIR, "secrets/pki/root/root.crt"), os.path.join(cfgdir, "core-ca.pem"))
+        shutil.copy(os.path.join(WORK, f"{NODE}.token"), os.path.join(cfgdir, "xui-token"))
+    finally:
+        os.umask(old)
+    with open(os.path.join(cfgdir, "agent.conf"), "w") as f:
+        f.write("CORE_ADDR=nodegw:9443\nCORE_CA_FILE=/etc/routevpn-agent/core-ca.pem\n"
+                f"XUI_URL={PANEL}\nXUI_TOKEN_FILE=/etc/routevpn-agent/xui-token\nSTATE_DIR=/etc/routevpn-agent/state\n"
+                "HANDSHAKE_INTERVAL=5s\nUSAGE_INTERVAL=10s\nDRIFT_INTERVAL=30s\nLOG_LEVEL=info\n")
+    old = os.umask(0o077)
+    with open(os.path.join(cfgdir, "token"), "w") as f:
+        f.write(token + "\n")
+    os.umask(old)
+    # The Agent runs unprivileged, as under systemd (User=routevpn-agent).
+    for root, dirs, files in os.walk(cfgdir):
+        for x in [root] + [os.path.join(root, y) for y in files]:
+            os.chown(x, AGENT_UID, AGENT_UID)
+    run = ["docker", "run", "--rm", "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL", "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro",
+           "-v", f"{cfgdir}:/etc/routevpn-agent", "debian:13-slim", "/usr/local/bin/routevpn-agent"]
+    out = subprocess.run(run + ["check", "--config", "/etc/routevpn-agent/agent.conf"], capture_output=True, text=True).stdout
+    print(out)
+    check("reachable, version 3.10.0, settings safe" in out and 'engine "default": inbound port 51820, 10.70.0.0/24, fd70::/120' in out
+          and "node gateway nodegw:9443: TLS 1.3" in out, "routevpn-agent check: panel, engine and gateway")
+    out = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/etc/routevpn-agent/token"],
+                         capture_output=True, text=True)
+    check(out.returncode == 0 and node_id in out.stdout, f"enrolled as node {node_id}")
+    os.remove(os.path.join(cfgdir, "token"))
+    again = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/dev/null"], capture_output=True, text=True)
+    check(again.returncode != 0 and "already enrolled" in again.stderr, "a second enrolment is refused without --force")
+    sh("docker", "rm", "-f", AGENT, check_rc=False)
+    sh("docker", "run", "-d", "--name", AGENT, "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL",
+       "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro", "-v", f"{cfgdir}:/etc/routevpn-agent", "debian:13-slim",
+       "/usr/local/bin/routevpn-agent", "run", "--config", "/etc/routevpn-agent/agent.conf")
+
+    def healthy():
+        n = api("GET", f"/api/v1/admin/nodes/{node_id}", admin)
+        return n if n.get("health") == "healthy" and n.get("engine") else None
+    n = wait("the node to become healthy with its engine reported", healthy, 60)
+    eng = n["engine"]
+    check(eng.get("ipv4_subnet") == V4 and eng.get("ipv6_subnet") == V6 and eng.get("listen_port") == 51820,
+          f"the Core holds the engine as reported: {eng.get('ipv4_subnet')} {eng.get('ipv6_subnet')} port {eng.get('listen_port')}")
+    api("POST", f"/api/v1/admin/nodes/{node_id}/enable", admin)
+
+    step("a customer connects a device")
+    cust, cust_id = customer()
+    plan = api("POST", "/api/v1/admin/plans", admin, {"code": "e2e-agent-" + secrets.token_hex(3), "name": "Agent e2e",
+                                                     "duration_days": 30, "device_limit": 2})["id"]
+    api("POST", "/api/v1/admin/subscriptions", admin, {"user_id": cust_id, "plan_id": plan})
+    priv, pub = keypair()
+    dev = api("POST", "/api/v1/devices", cust, {"name": "Laptop", "platform": "linux", "public_key": pub})["id"]
+    conn = wait("an eligible server", lambda: api("POST", "/api/v1/vpn/connect", cust, {"device_id": dev, "region_code": region}), 60, 2)
+    conn_id = conn["id"]
+    view = wait("the connection to become active", lambda: (lambda v: v if v["status"] == "active" else None)(
+        api("GET", f"/api/v1/vpn/connections/{conn_id}", cust)), 60)
+    cfg = view["config"]
+    check(cfg["address"] == "10.70.0.2/32, fd70::2/128" and cfg["endpoint"] == f"{NODE_IP}:51820" and cfg["server_public_key"] == server_pub
+          and "PrivateKey" not in cfg["text"] and "Jc = 4" in cfg["text"], f"configuration: {cfg['address']} via {cfg['endpoint']}")
+    clients = managed_clients()
+    email = "rv-" + conn_id
+    check(email in clients and clients[email]["allowedIPs"] == "10.70.0.2/32,fd70::2/128" and clients[email]["publicKey"] == pub
+          and clients[email]["inboundIds"] == [inbound["id"]], "the Agent created the peer in 3x-ui exactly")
+
+    step("the device's tunnel: handshake and data")
+    params = {p["key"].lower(): p["value"] for p in cfg["obfuscation"]}
+    for k in ("jc", "jmin", "jmax", "s1", "s2", "s3", "s4"):
+        params[k] = int(params.get(k, 0))
+    check(params["jc"] == 4 and params["h1"] == "1000", "the configuration carries the inbound's obfuscation parameters")
+    ctpl = json.loads(panel(CLIENT, "POST", "/panel/api/xray/"))["xraySetting"]
+    ctpl["inbounds"] = [i for i in ctpl["inbounds"] if i.get("tag") == "api"] + [
+        {"tag": "socks", "listen": "127.0.0.1", "port": 1080, "protocol": "socks", "settings": {"auth": "noauth", "udp": True}}]
+    awg = {"secretKey": priv, "address": [a.strip() for a in cfg["address"].split(",")], "mtu": 1280,
+           "peers": [{"publicKey": cfg["server_public_key"], "allowedIPs": ["0.0.0.0/0", "::/0"], "endpoint": cfg["endpoint"], "keepAlive": 25}]}
+    awg.update(params)
+    ctpl["outbounds"] = [{"tag": "awg", "protocol": "amneziawg", "settings": awg}, {"tag": "direct", "protocol": "freedom", "settings": {}}]
+    ctpl["routing"]["rules"] = [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"},
+                                {"type": "field", "inboundTag": ["socks"], "outboundTag": "awg"}]
+    panel(CLIENT, "POST", "/panel/api/xray/update", form=json.dumps(ctpl))
+    sh("docker", "restart", CLIENT)
+    r = wait("HTTP through the tunnel", lambda: (lambda s: s if s.startswith("200 ") else None)(via_tunnel("hello.txt")), 60, 2)
+    check(r == "200 6", "HTTP through the AmneziaWG tunnel to the sink")
+    r = via_tunnel("blob", 30)
+    check(r == f"200 {len(blob)}", f"2 MiB downloaded through the tunnel ({r})")
+
+    def session():
+        s = api("GET", "/api/v1/vpn/sessions", cust)
+        return s if isinstance(s, list) and s else None
+    sessions = wait("the Core to record the session from the Agent's handshake report", session, 60, 2)
+    check(len(sessions) >= 1, f"session recorded ({len(sessions)})")
+
+    def usage_tx():
+        return sum(d["tx_bytes"] for d in api("GET", "/api/v1/usage", cust).get("daily") or [])
+
+    def usage():
+        u = api("GET", "/api/v1/usage", cust)
+        days = u.get("daily") or []
+        tx = sum(d["tx_bytes"] for d in days)
+        return u if tx >= len(blob) else None
+    u = wait("the Core to account the downloaded bytes", usage, 90, 3)
+    rx = sum(d["rx_bytes"] for d in u["daily"])
+    tx = sum(d["tx_bytes"] for d in u["daily"])
+    check(tx >= len(blob) and rx < tx, f"usage: tx {tx} bytes to the client (>= 2 MiB), rx {rx} from it: directions right")
+
+    step("drift: a managed client deleted by hand comes back")
+    other_pub = keypair()[1]
+    panel(NODE, "POST", "/panel/api/clients/add", {"client": {"email": "operator-test", "publicKey": other_pub, "enable": True,
+                                                              "allowedIPs": ["10.70.0.200/32"]}, "inboundIds": [inbound["id"]]})
+    # The Core also reconciles every node once per 15-minute bucket (the
+    # first soon after it connects). Let this bucket's run finish first, so
+    # the repair below comes from the Agent's drift report.
+    def periodic_done():
+        if 900 - time.time() % 900 < 120:
+            return None  # too close to the next bucket
+        q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'periodic' "
+             f"AND payload->>'node_id' = '{node_id}' AND created_at >= date_bin('15 minutes', now(), 'epoch')")
+        return int(core_sql(q)) > 0
+    wait("this bucket's periodic reconciliation", periodic_done, 360, 3)
+    mark = len(agent_log_lines())
+    panel(NODE, "POST", f"/panel/api/clients/del/{email}")
+    check(email not in managed_clients(), "client deleted by hand")
+    wait("the Agent to report the drift", lambda: any("peers drifted" in l for l in agent_log_lines()[mark:]), 90, 2)
+    check(True, "the Agent detected the drift and reported it")
+    wait("a reconciliation to restore the client", lambda: email in managed_clients(), 90, 2)
+    check(managed_clients()[email]["allowedIPs"] == "10.70.0.2/32,fd70::2/128", "client restored with its addresses")
+    wait("the tunnel after the repair", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
+    check(True, "tunnel works again")
+
+    step("the 3x-ui service restarts: the Agent reports it and the Core reconciles")
+    tx_before = usage_tx()
+    mark = len(agent_log_lines())
+    since = core_sql("SELECT clock_timestamp()")
+    pids = [l.split()[0] for l in sh("docker", "top", NODE, "-o", "pid,args").splitlines()[1:] if l.split()[1:] == ["/usr/local/x-ui/x-ui", "run"]]
+    check(len(pids) == 1, "found the 3x-ui process")
+    os.kill(int(pids[0]), 15)
+    wait("the Agent to see the restart", lambda: any("engine restarted" in l for l in agent_log_lines()[mark:]), 120, 2)
+    check(True, "the Agent detected the 3x-ui restart and reported it")
+    q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'engine_restarted' "
+         f"AND payload->>'node_id' = '{node_id}' AND created_at >= '{since}'")
+    wait("the Core's engine_restarted reconciliation", lambda: int(core_sql(q)) > 0, 60, 2)
+    check(True, "the Core ran a reconciliation for the restart")
+    check(email in managed_clients(), "the peer is still in place after the restart")
+    clients = panel(NODE, "GET", "/panel/api/clients/list")
+    check(any(c["email"] == "operator-test" for c in clients), "the operator's own client survived the reconciliations")
+    wait("the tunnel after the 3x-ui restart", lambda: via_tunnel("hello.txt").startswith("200 "), 90, 2)
+    check(True, "tunnel works again after the 3x-ui restart")
+    time.sleep(25)  # two usage reports
+    tx_after = usage_tx()
+    check(tx_before <= tx_after < tx_before + 64 * 1024, f"usage after the restart is not counted twice (tx {tx_before} -> {tx_after})")
+
+    step("the Agent restarts and keeps its state")
+    sh("docker", "restart", AGENT)
+    wait("the node to stay healthy", healthy, 60)
+    wait("the tunnel after the Agent restart", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
+    check(True, "Agent restart: stream reopened, tunnel unaffected")
+
+    step("disconnect removes the peer")
+    api("POST", "/api/v1/vpn/disconnect", cust, {"device_id": dev}, ok=(204,))
+    wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn_id}", cust)["status"] == "revoked", 60)
+    check(email not in managed_clients(), "the Agent removed the peer from 3x-ui")
+    check(not via_tunnel("hello.txt", 5).startswith("200 "), "the revoked device's tunnel no longer passes traffic")
+
+    step("logs")
+    logs = agent_logs()
+    tok = open(os.path.join(WORK, f"{NODE}.token")).read().strip()
+    check(tok not in logs and token not in logs and priv not in logs, "no panel token, enrolment token or private key in the Agent's logs")
+    errors = [l for l in logs.splitlines() if "level=ERROR" in l]
+    check(not errors, f"no ERROR lines in the Agent's log ({len(errors)})")
+    print("\n".join(l for l in logs.splitlines() if "level=WARN" in l)[:2000])
+
+    print(f"\ne2e: {sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        if os.environ.get("E2E_KEEP") != "1":
+            for c in (AGENT, CLIENT, SINK, NODE):
+                subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+            subprocess.run(["docker", "network", "rm", NET], capture_output=True)
