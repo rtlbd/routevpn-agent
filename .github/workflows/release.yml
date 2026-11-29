@@ -1,14 +1,21 @@
 # Release: on a version tag on main, test, build the static binaries
-# (linux/amd64, linux/arm64), the installer and SHA256SUMS, attach signed
-# build provenance (GitHub artifact attestations, Sigstore-signed) and
-# publish them as a GitHub release. Installing stays a manual, documented
-# step (docs/install.md).
+# (linux/amd64, linux/arm64), the installer and SHA256SUMS; build, scan and
+# push the container image ghcr.io/<owner>/<repo>:<tag> (both
+# architectures, from the same binaries); and publish a GitHub release.
+# Installing stays a manual, documented step (docs/install.md).
+#
+# Attestations (signed build provenance, GitHub artifact attestations) run
+# only when the repository variable ATTESTATIONS is "true". GitHub offers
+# them for private repositories only on some plans; elsewhere the API
+# refuses ("Feature not available"), which would fail the release.
 #
 # Runners: `runs-on` reads the repository variable RELEASE_RUNS_ON (JSON
 # array) and defaults to ["ubuntu-latest"], a fresh GitHub-hosted VM per run.
-# Never point it at runners that also run pull-request jobs. Only the
-# workflow's GITHUB_TOKEN is used (contents: write, attestations: write,
-# id-token: write).
+# Never point it at runners that also run pull-request jobs: code from a pull
+# request could then re-tag an image between the scan and the push, or read
+# this job's token. Only the workflow's GITHUB_TOKEN is used (contents:
+# write, packages: write; attestations: write and id-token: write for the
+# attestations).
 
 name: release
 
@@ -33,6 +40,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+      packages: write
       id-token: write
       attestations: write
     env:
@@ -58,7 +66,8 @@ jobs:
         run: make dist VERSION="${TAG#v}"
       - name: Verify the binary reports its version
         run: '[ "$(./dist/routevpn-agent-linux-amd64 version)" = "${TAG#v}" ]'
-      - name: Attest build provenance
+      - name: Attest build provenance of the files
+        if: vars.ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
@@ -67,10 +76,94 @@ jobs:
             dist/install.sh
             dist/routevpn-agent.service
             dist/SHA256SUMS
+      - name: Image name and job-local Docker configuration
+        # DOCKER_CONFIG goes to every later step (the attest action pushes
+        # with these credentials) and is removed at the end.
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >> "$GITHUB_ENV"
+      - name: Build the images (linux/amd64, linux/arm64)
+        # Only COPY steps (Dockerfile): no emulation, and each image holds
+        # the binary SHA256SUMS lists.
+        run: |
+          for arch in amd64 arm64; do
+            docker build --platform "linux/$arch" --provenance=false --sbom=false -t "$IMAGE:$TAG-$arch" -f Dockerfile dist/
+            id=$(docker image inspect "$IMAGE:$TAG-$arch" --format '{{.Id}}')
+            echo "IMAGE_ID_${arch^^}=$id" >> "$GITHUB_ENV"
+          done
+      - name: Verify the images
+        run: |
+          for arch in amd64 arm64; do
+            [ "$(docker image inspect "$IMAGE:$TAG-$arch" --format '{{.Os}}/{{.Architecture}}')" = "linux/$arch" ]
+            [ "$(docker image inspect "$IMAGE:$TAG-$arch" --format '{{.Config.User}}')" = "nonroot:nonroot" ]
+          done
+          [ "$(docker run --rm "$IMAGE:$TAG-amd64" version)" = "${TAG#v}" ]
+      - name: Trivy vulnerability scan (fails on fixable HIGH/CRITICAL)
+        run: |
+          for arch in amd64 arm64; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+              aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb image \
+              --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL --scanners vuln --no-progress \
+              --db-repository mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2 \
+              "$IMAGE:$TAG-$arch"
+          done
+      - name: Push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          refs=()
+          for arch in amd64 arm64; do
+            # Push exactly the images that were built and scanned.
+            want=IMAGE_ID_${arch^^}
+            [ "$(docker image inspect "$IMAGE:$TAG-$arch" --format '{{.Id}}')" = "${!want}" ] || { echo "image changed after the scan"; exit 1; }
+            docker push "$IMAGE:$TAG-$arch"
+            d=$(docker image inspect "$IMAGE:$TAG-$arch" --format '{{join .RepoDigests "\n"}}' | grep "^$IMAGE@" | cut -d@ -f2)
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for $arch"; exit 1; }
+            refs+=("$IMAGE@$d")
+          done
+          # One tag for both architectures.
+          docker buildx imagetools create -t "$IMAGE:$TAG" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for the index"; exit 1; }
+          echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: Attest build provenance of the image
+        if: vars.ATTESTATIONS == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
       - name: Publish the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ATTESTATIONS: ${{ vars.ATTESTATIONS }}
         run: |
+          verify="Verify a download: sha256sum -c SHA256SUMS (downloaded with gh release download)."
+          if [ "$ATTESTATIONS" = true ]; then
+            verify="Verify a download: gh attestation verify FILE --repo $GITHUB_REPOSITORY; the image: gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY."
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "RouteVPN Agent $TAG" \
-            --notes "Install or upgrade: see docs/install.md. Verify a download: gh attestation verify FILE --repo $GITHUB_REPOSITORY" \
+            --notes "Install or upgrade: see docs/install.md. Container image: $IMAGE:$TAG ($IMAGE@$DIGEST). $verify" \
             dist/routevpn-agent-linux-amd64 dist/routevpn-agent-linux-arm64 dist/install.sh dist/routevpn-agent.service dist/SHA256SUMS
+      - name: Summary
+        env:
+          ATTESTATIONS: ${{ vars.ATTESTATIONS }}
+        run: |
+          {
+            echo "### $TAG"
+            echo
+            echo "Image: \`$IMAGE:$TAG\` = \`$IMAGE@$DIGEST\` (linux/amd64, linux/arm64)"
+            echo
+            if [ "$ATTESTATIONS" = true ]; then
+              echo "Attestations: files and image."
+            else
+              echo "Attestations: skipped (repository variable ATTESTATIONS is not \"true\")."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/docker-config"
+          for arch in amd64 arm64; do docker rmi "$IMAGE:$TAG-$arch" >/dev/null 2>&1 || true; done

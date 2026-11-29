@@ -28,6 +28,9 @@ journalctl -u routevpn-agent -f
 The Agent refuses to touch a panel that is not safe and says why
 (`routevpn-agent check`).
 
+Each release is also a container image, `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z`
+(linux/amd64, linux/arm64); running it: [docs/install.md](docs/install.md#docker).
+
 ## Docs
 
 - [install.md](docs/install.md) — install, upgrade, uninstall, re-enrol

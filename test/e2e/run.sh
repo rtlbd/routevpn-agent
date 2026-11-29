@@ -29,9 +29,15 @@ docker network inspect "${COMPOSE_PROJECT_NAME}_agents" >/dev/null 2>&1 ||
 # its workspace with the Docker host (at the same path).
 mkdir -p .e2e-work
 work=$(mktemp -d "$PWD/.e2e-work/run.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+# The Agent runs from its release image (Dockerfile), built here from this
+# checkout's binary.
+arch=$(go env GOARCH)
+AGENT_IMAGE="routevpn-agent:e2e-${E2E_PREFIX:-rv-e2e}-$$"
+trap 'rm -rf "$work"; docker rmi "$AGENT_IMAGE" >/dev/null 2>&1 || true' EXIT
 chmod 755 "$work"
-CGO_ENABLED=0 go build -trimpath -o "$work/routevpn-agent" ./cmd/routevpn-agent
+mkdir "$work/image"
+CGO_ENABLED=0 go build -trimpath -o "$work/image/routevpn-agent-linux-$arch" ./cmd/routevpn-agent
+docker build -q --platform "linux/$arch" -t "$AGENT_IMAGE" -f Dockerfile "$work/image" >/dev/null
 XUI_IMAGE=$(test/xui/image.sh)
-export XUI_IMAGE AGENT_BIN="$work/routevpn-agent" E2E_WORK="$work/run"
+export XUI_IMAGE AGENT_IMAGE E2E_WORK="$work/run"
 python3 -I test/e2e/run.py

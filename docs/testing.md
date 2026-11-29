@@ -18,8 +18,10 @@ CORE_DIR=../routevpn-core COMPOSE_PROJECT_NAME=routevpn make test-e2e
 ```
 
 Set `E2E_API`/`E2E_MAILPIT` (or `HTTP_PORT`/`MAILPIT_UI_PORT`) if the stack
-uses other host ports. It builds the Agent, starts a 3x-ui node (with the
-Agent in its network namespace, unprivileged), a second 3x-ui as the
+uses other host ports. It builds the Agent and its container image (the
+release `Dockerfile`), starts a 3x-ui node (with the Agent from that image
+in its network namespace, unprivileged, its configuration read-only and its
+state in a volume, as in [install.md](install.md#docker)), a second 3x-ui as the
 customer's AmneziaWG client and an HTTP server behind the tunnel, and
 checks, with nothing mocked:
 
@@ -55,6 +57,13 @@ starts its Compose stack with throwaway secrets and its own host ports, and
 runs the test. Runs are serialised (`concurrency: agent-e2e`).
 routevpn-core's `agent-e2e.yml` runs the same test from the Core's side,
 against this repository.
+
+`.github/workflows/release.yml` runs on a `vX.Y.Z` tag on `main`. It tests,
+builds the binaries, builds the linux/amd64 and linux/arm64 images from
+them, scans the images with Trivy (fixable HIGH/CRITICAL fail the release),
+pushes `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z` (one tag for both
+architectures) and publishes the GitHub release. Attestations run only
+with the repository variable `ATTESTATIONS=true` ([install.md](install.md)).
 
 Both repositories are private, and neither job uses a key or a token: each
 repository has a small composite action (`.github/actions/agent-source`
