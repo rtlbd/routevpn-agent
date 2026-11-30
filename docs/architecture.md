@@ -60,10 +60,24 @@ out of service.
 
 ## Commands
 
-Commands are applied one at a time, in order, and each result is cached by
-`command_id` for 10 minutes, so a re-delivered command is answered without
-being applied twice. A command past its deadline is refused (`UNAVAILABLE`)
-without being applied.
+Commands are applied in order, and each result is cached by `command_id`
+for 10 minutes, so a re-delivered command is answered without being applied
+twice. A command past its deadline is refused (`UNAVAILABLE`) without being
+applied.
+
+**Batching.**
+- Every change of a 3x-ui inbound's clients resets the sessions of all of
+  them for about 15 s ([3x-ui.md](3x-ui.md)). So EnsurePeer and RevokePeer
+  commands that arrive within `BATCH_WINDOW` (default 1 s) of the first are
+  applied together. That is one panel `Inspect`, one bulk delete and one
+  bulk create (`Engine.Apply`), and costs one reset instead of one per peer.
+- A Reconcile, or a second command for a peer already in the batch, ends
+  the batch; it is handled next, so the order is kept.
+- Each command gets the result it would get alone. Tombstones and older
+  generations are answered from the store, replays from the cache, and
+  failures are reported per peer.
+- A lone command is applied as before, with a single-client call verified
+  by reading the client back.
 
 - **EnsurePeer**: applies the peer if its generation is newer than both the
   applied one and the peer's tombstone; otherwise answers `OK` with the

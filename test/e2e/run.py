@@ -505,7 +505,10 @@ def main():
     together = [l for l in agent_log_lines()[mark:] if "peer commands applied together" in l]
     check(any("ensure=2" in l and "created=2" in l for l in together), f"two connects reached 3x-ui as one change ({together})")
     check(all(f"rv-{c}" in managed_clients() for c in conns2), "both peers are in 3x-ui")
-    check(via_tunnel("hello.txt").startswith("200 "), "the first device's tunnel still works")
+    # The change resets the inbound's sessions (about 15 s): the first
+    # device's tunnel comes back on its own.
+    wait("the first device's tunnel after the change", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
+    check(True, "the first device's tunnel recovers after the change")
     mark = len(agent_log_lines())
     for c in conns2:
         api("POST", f"/api/v1/admin/peers/{c}/revoke", admin)

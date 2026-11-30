@@ -46,6 +46,26 @@ Core's rules, or its subnets overlap another engine's.
   (2 000 peers reconcile in about 2 s on the test machine).
 - A missing client is `success:false` with "record not found"; that is the
   only "not found" the Agent accepts as already removed.
+- **Every change of an inbound's clients resets all its sessions.** 3x-ui
+  replaces the inbound's whole peer set (`replace_peers`), so every
+  connected client loses its session and recovers only after WireGuard's own
+  timers: 10 s keepalive and a 5 s rekey timeout. Measured with a real
+  tunnel, an HTTP request every 0.3 s, and the tunnel stable for 50 s before
+  each change:
+
+  | Change | Tunnel without traffic |
+  |---|---|
+  | `clients/add` (one) | 15 s |
+  | `clients/bulkCreate` (ten) | 16 s |
+  | `clients/del` (one) | 15 s |
+  | `clients/bulkDel` (ten) | 15 s |
+
+  A bulk call costs one reset however many clients it carries. The Agent
+  therefore applies the peer commands that arrive within `BATCH_WINDOW`
+  with one bulk delete and one bulk create ([architecture.md](architecture.md#commands)),
+  and the Core keeps a device's peer across disconnects (its ADR-0028). The
+  Xray restart that 3x-ui does within 30 s of each change caused no
+  further gap.
 
 ## Runtime facts
 
