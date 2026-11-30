@@ -1298,3 +1298,81 @@ func TestKeyHeldByTwoClients(t *testing.T) {
 		}
 	})
 }
+
+// Apply changes only the listed peers, in one bulk delete and one bulk
+// create (one reset of the inbound's sessions instead of one per peer).
+func TestApply(t *testing.T) {
+	f, x, v := twoEngines(t)
+	ctx := context.Background()
+	alice := &fakeClient{Email: "alice@example.com", PublicKey: KeyString(testKey(100)), AllowedIPs: []string{"10.8.1.250/32"}, Enable: true, InboundIDs: []int{defInbound}}
+	f.put(alice)
+	keep := mustPeer(t, 1, "default", "10.8.1.2/32") // not listed: left alone
+	gone := mustPeer(t, 2, "default", "10.8.1.3/32") // removed
+	gone2 := mustPeer(t, 3, "alt", "10.9.0.3/32")    // removed
+	same := mustPeer(t, 4, "default", "10.8.1.4/32") // ensured, already exact
+	moved := mustPeer(t, 5, "alt", "10.9.0.5/32")    // ensured on another engine
+	for _, p := range []Peer{keep, gone, same} {
+		f.putPeer(p, defInbound)
+	}
+	f.putPeer(gone2, altInbound)
+	f.putPeer(moved, altInbound)
+	moved2 := moved
+	moved2.Engine, moved2.AllowedIPs, moved2.Generation = "default", pfx("10.8.1.5/32"), 2
+	n1 := mustPeer(t, 6, "default", "10.8.1.6/32")
+	n2 := mustPeer(t, 7, "alt", "10.9.0.7/32")
+	n3 := mustPeer(t, 8, "default", "10.8.1.8/32") // takes the key of the removed gone
+	n3.PublicKey = gone.PublicKey
+	bad := mustPeer(t, 9, "alt", "10.8.1.9/32") // outside alt's subnet
+	missing := testID(99)                       // revoked, but has no client
+
+	f.resetCalls()
+	out, err := x.Apply(ctx, v, []Peer{same, moved2, n1, n2, n3, bad}, []string{gone.ID, gone2.ID, missing, gone.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.RemovedIDs, []string{gone.ID, gone2.ID}) || out.Removed != 2 {
+		t.Fatalf("removed %v", out.RemovedIDs)
+	}
+	wantApplied := map[string]uint64{same.ID: 1, moved.ID: 2, n1.ID: 1, n2.ID: 1, n3.ID: 1}
+	if !maps.Equal(out.Applied, wantApplied) {
+		t.Fatalf("applied %v", out.Applied)
+	}
+	if len(out.Failed) != 1 || !errors.Is(out.Failed[bad.ID], ErrPrecondition) {
+		t.Fatalf("failed %v", out.Failed)
+	}
+	if !slices.Equal(out.Recreated, []string{moved.ID, n1.ID, n2.ID, n3.ID}) {
+		t.Fatalf("recreated %v", out.Recreated)
+	}
+	// One bulk delete (the removals, then the move) and one bulk create.
+	if got := f.mutating(); !slices.Equal(got, []string{"POST /panel/api/clients/bulkDel", "POST /panel/api/clients/bulkCreate"}) {
+		t.Fatalf("panel changes %v", got)
+	}
+	if len(f.bulkDelEmails) != 1 || !slices.Equal(f.bulkDelEmails[0], []string{Email(gone.ID), Email(gone2.ID), Email(moved.ID)}) {
+		t.Fatalf("bulk delete %v", f.bulkDelEmails)
+	}
+	if !slices.Equal(f.bulkCreates, []int{4}) {
+		t.Fatalf("bulk creates %v", f.bulkCreates)
+	}
+	checkStored(t, f, keep, defInbound)
+	checkStored(t, f, same, defInbound)
+	checkStored(t, f, moved2, defInbound)
+	checkStored(t, f, n1, defInbound)
+	checkStored(t, f, n2, altInbound)
+	checkStored(t, f, n3, defInbound)
+	if f.client(alice.Email) == nil || f.client(Email(gone.ID)) != nil || f.client(Email(gone2.ID)) != nil || f.client(Email(bad.ID)) != nil {
+		t.Fatal("wrong clients removed or created")
+	}
+
+	// Nothing to do: no panel change at all.
+	f.resetCalls()
+	out, err = x.Apply(ctx, v, []Peer{same}, []string{gone.ID})
+	if err != nil || len(f.mutating()) != 0 || len(out.RemovedIDs) != 0 || out.Applied[same.ID] != 1 {
+		t.Fatalf("no-op: %+v %v %v", out, err, f.mutating())
+	}
+
+	// A peer both ensured and removed is refused before any change.
+	f.resetCalls()
+	if _, err := x.Apply(ctx, v, []Peer{same}, []string{same.ID}); !errors.Is(err, ErrInvalid) || len(f.mutating()) != 0 {
+		t.Fatalf("ensured and removed: %v %v", err, f.mutating())
+	}
+}

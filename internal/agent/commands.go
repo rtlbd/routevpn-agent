@@ -22,6 +22,7 @@ type Engine interface {
 	Ensure(ctx context.Context, v *engine.View, p engine.Peer) (created bool, err error)
 	Remove(ctx context.Context, peerID string) (removed bool, err error)
 	Reconcile(ctx context.Context, v *engine.View, desired []engine.Peer) (*engine.Outcome, error)
+	Apply(ctx context.Context, v *engine.View, ensure []engine.Peer, remove []string) (*engine.Outcome, error)
 	Clients(ctx context.Context) (map[string]*engine.Current, map[string]string, error)
 	Handshakes(ctx context.Context, v *engine.View) ([]engine.Handshake, error)
 }
@@ -98,11 +99,7 @@ func (p *processor) handle(ctx context.Context, cmd *agentv1.ConnectResponse) *a
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
-	for id, c := range p.cache {
-		if now.Sub(c.at) > replayTTL {
-			delete(p.cache, id)
-		}
-	}
+	p.pruneCache(now)
 	id := cmd.GetCommandId()
 	if id == "" {
 		return &agentv1.CommandResult{Status: agentv1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, Message: "command without command_id"}
@@ -115,6 +112,15 @@ func (p *processor) handle(ctx context.Context, cmd *agentv1.ConnectResponse) *a
 	res.CommandId = id
 	p.cache[id] = cached{res: res, at: now}
 	return res
+}
+
+// pruneCache drops results older than replayTTL. p.mu must be held.
+func (p *processor) pruneCache(now time.Time) {
+	for id, c := range p.cache {
+		if now.Sub(c.at) > replayTTL {
+			delete(p.cache, id)
+		}
+	}
 }
 
 func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now time.Time) *agentv1.CommandResult {

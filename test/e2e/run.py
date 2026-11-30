@@ -16,8 +16,9 @@ Steps: enrol the node with a token from the Core's admin API; a verified
 customer with a subscription connects a device; the Agent creates the peer
 in 3x-ui; the client handshakes and moves data through the tunnel; the Core
 records the session and the usage; drift (a client deleted by hand) and a
-3x-ui restart are repaired by reconciliation; disconnecting removes the
-peer. Nothing here is mocked.
+3x-ui restart are repaired by reconciliation; peer commands that arrive
+together reach 3x-ui as one change; revoking a connection removes the peer.
+Nothing here is mocked.
 """
 import base64
 import hashlib
@@ -335,7 +336,7 @@ def main():
     with open(os.path.join(cfgdir, "agent.conf"), "w") as f:
         f.write("CORE_ADDR=nodegw:9443\nCORE_CA_FILE=/etc/routevpn-agent/core-ca.pem\n"
                 f"XUI_URL={PANEL}\nXUI_TOKEN_FILE=/etc/routevpn-agent/xui-token\n"
-                "HANDSHAKE_INTERVAL=5s\nUSAGE_INTERVAL=10s\nDRIFT_INTERVAL=30s\nLOG_LEVEL=info\n")
+                "HANDSHAKE_INTERVAL=5s\nUSAGE_INTERVAL=10s\nDRIFT_INTERVAL=30s\nBATCH_WINDOW=3s\nLOG_LEVEL=info\n")
     old = os.umask(0o077)
     with open(os.path.join(cfgdir, "token"), "w") as f:
         f.write(token + "\n")
@@ -490,8 +491,32 @@ def main():
     wait("the tunnel after the Agent restart", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
     check(True, "Agent restart: stream reopened, tunnel unaffected")
 
-    step("disconnect removes the peer")
-    api("POST", "/api/v1/vpn/disconnect", cust, {"device_id": dev}, ok=(204,))
+    step("peer commands that arrive together reach 3x-ui as one change")
+    # Every change of an inbound's clients resets all its sessions
+    # (docs/3x-ui.md): two connects, then two revocations, made together.
+    cust2, cust2_id = customer()
+    api("POST", "/api/v1/admin/subscriptions", admin, {"user_id": cust2_id, "plan_id": plan})
+    devs2 = [api("POST", "/api/v1/devices", cust2, {"name": f"Phone {i}", "platform": "android", "public_key": keypair()[1]})["id"]
+             for i in (1, 2)]
+    mark = len(agent_log_lines())
+    conns2 = [api("POST", "/api/v1/vpn/connect", cust2, {"device_id": d, "region_code": region})["id"] for d in devs2]
+    for c in conns2:
+        wait("the connection to become active", lambda c=c: api("GET", f"/api/v1/vpn/connections/{c}", cust2)["status"] == "active", 60)
+    together = [l for l in agent_log_lines()[mark:] if "peer commands applied together" in l]
+    check(any("ensure=2" in l and "created=2" in l for l in together), f"two connects reached 3x-ui as one change ({together})")
+    check(all(f"rv-{c}" in managed_clients() for c in conns2), "both peers are in 3x-ui")
+    check(via_tunnel("hello.txt").startswith("200 "), "the first device's tunnel still works")
+    mark = len(agent_log_lines())
+    for c in conns2:
+        api("POST", f"/api/v1/admin/peers/{c}/revoke", admin)
+    for c in conns2:
+        wait("the connection to be revoked", lambda c=c: api("GET", f"/api/v1/vpn/connections/{c}", cust2)["status"] == "revoked", 60)
+    together = [l for l in agent_log_lines()[mark:] if "peer commands applied together" in l]
+    check(any("revoke=2" in l and "removed=2" in l for l in together), f"two revocations reached 3x-ui as one change ({together})")
+    check(not any(f"rv-{c}" in managed_clients() for c in conns2), "both peers are gone from 3x-ui")
+
+    step("revoking the connection removes the peer")
+    api("POST", f"/api/v1/admin/peers/{conn_id}/revoke", admin)
     wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn_id}", cust)["status"] == "revoked", 60)
     check(email not in managed_clients(), "the Agent removed the peer from 3x-ui")
     check(not via_tunnel("hello.txt", 5).startswith("200 "), "the revoked device's tunnel no longer passes traffic")

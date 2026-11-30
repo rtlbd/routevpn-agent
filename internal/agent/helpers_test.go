@@ -132,6 +132,7 @@ type fakeEngine struct {
 	ensure     func(engine.Peer) (bool, error)
 	remove     func(string) (bool, error)
 	reconcile  func([]engine.Peer) (*engine.Outcome, error)
+	apply      func([]engine.Peer, []string) (*engine.Outcome, error)
 	clients    func() (map[string]*engine.Current, error)
 	handshakes func() ([]engine.Handshake, error)
 
@@ -139,6 +140,13 @@ type fakeEngine struct {
 	ensured    []engine.Peer
 	removed    []string
 	reconciled [][]engine.Peer
+	applies    []applyCall
+}
+
+// applyCall is one Apply call of the fake engine.
+type applyCall struct {
+	ensure []engine.Peer
+	remove []string
 }
 
 func newFakeEngine() *fakeEngine {
@@ -194,6 +202,25 @@ func (f *fakeEngine) Reconcile(_ context.Context, _ *engine.View, desired []engi
 		return out, nil
 	}
 	return fn(desired)
+}
+
+// Apply records the call; unset, it applies every peer and removes every
+// listed one.
+func (f *fakeEngine) Apply(_ context.Context, _ *engine.View, ensure []engine.Peer, remove []string) (*engine.Outcome, error) {
+	f.mu.Lock()
+	f.applies = append(f.applies, applyCall{ensure: append([]engine.Peer(nil), ensure...), remove: append([]string(nil), remove...)})
+	fn := f.apply
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ensure, remove)
+	}
+	out := &engine.Outcome{Applied: map[string]uint64{}, Failed: map[string]error{}, RemovedIDs: append([]string(nil), remove...), Removed: len(remove)}
+	for _, p := range ensure {
+		out.Applied[p.ID] = p.Generation
+		out.Recreated = append(out.Recreated, p.ID)
+		out.Created++
+	}
+	return out, nil
 }
 
 func (f *fakeEngine) Clients(context.Context) (map[string]*engine.Current, map[string]string, error) {
@@ -338,4 +365,11 @@ func drain(ch chan *agentv1.ConnectRequest) []*agentv1.ConnectRequest {
 			return out
 		}
 	}
+}
+
+// reset forgets the recorded calls.
+func (f *fakeEngine) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inspects, f.ensured, f.removed, f.reconciled, f.applies = 0, nil, nil, nil, nil
 }

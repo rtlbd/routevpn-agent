@@ -53,7 +53,12 @@ type Config struct {
 	HandshakeInterval time.Duration
 	UsageInterval     time.Duration
 	DriftInterval     time.Duration
-	XUITimeout        time.Duration
+	// BatchWindow is how long peer commands are gathered before they are
+	// applied together: every client change on a 3x-ui inbound resets the
+	// sessions of all its clients, once per change. 0 applies each command
+	// at once.
+	BatchWindow time.Duration
+	XUITimeout  time.Duration
 }
 
 var serverNamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.:-]{0,251}[A-Za-z0-9])?$`)
@@ -65,7 +70,7 @@ var keys = map[string]bool{
 	"CORE_ADDR": true, "CORE_SERVER_NAME": true, "CORE_CA_FILE": true,
 	"XUI_URL": true, "XUI_TOKEN_FILE": true, "XUI_SERVER_NAME": true, "XUI_CA_FILE": true, "ENGINES": true,
 	"STATE_DIR": true, "LOG_LEVEL": true,
-	"HANDSHAKE_INTERVAL": true, "USAGE_INTERVAL": true, "DRIFT_INTERVAL": true, "XUI_TIMEOUT": true,
+	"HANDSHAKE_INTERVAL": true, "USAGE_INTERVAL": true, "DRIFT_INTERVAL": true, "XUI_TIMEOUT": true, "BATCH_WINDOW": true,
 }
 
 // Load reads and validates the file at path.
@@ -151,7 +156,9 @@ func FromValues(v map[string]string) (*Config, error) {
 		HandshakeInterval: dur("HANDSHAKE_INTERVAL", 15*time.Second, 5*time.Second, 10*time.Minute),
 		UsageInterval:     dur("USAGE_INTERVAL", 60*time.Second, 10*time.Second, time.Hour),
 		DriftInterval:     dur("DRIFT_INTERVAL", 5*time.Minute, 30*time.Second, 24*time.Hour),
-		XUITimeout:        dur("XUI_TIMEOUT", 10*time.Second, time.Second, 2*time.Minute),
+		// The Core waits 20 s for a command's result.
+		BatchWindow: dur("BATCH_WINDOW", time.Second, 0, 5*time.Second),
+		XUITimeout:  dur("XUI_TIMEOUT", 10*time.Second, time.Second, 2*time.Minute),
 	}
 
 	if c.CoreAddr == "" {
