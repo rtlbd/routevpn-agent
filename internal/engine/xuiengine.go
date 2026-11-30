@@ -451,6 +451,23 @@ const bulkChunk = 500
 // created, changed ones updated, extras removed. Clients without the
 // managed prefix are never touched.
 func (x *XUI) Reconcile(ctx context.Context, v *View, desired []Peer) (*Outcome, error) {
+	return x.change(ctx, v, desired, nil, true)
+}
+
+// Apply makes the peers in ensure exist exactly as given and removes the
+// managed clients of the peers in remove, leaving every other client alone,
+// in as few panel changes as possible: one bulk delete and one bulk create
+// (plus one update per changed client). Every change of an inbound's
+// clients resets the sessions of all of them (docs/3x-ui.md), so commands
+// that arrive together are applied together. A peer must not be in both
+// lists. RemovedIDs lists the peers in remove that had a client.
+func (x *XUI) Apply(ctx context.Context, v *View, ensure []Peer, remove []string) (*Outcome, error) {
+	return x.change(ctx, v, ensure, remove, false)
+}
+
+// change is Reconcile (all=true: every managed client that is not desired
+// is removed) and Apply (all=false: only the managed clients of remove).
+func (x *XUI) change(ctx context.Context, v *View, desired []Peer, remove []string, all bool) (*Outcome, error) {
 	managed, keyOwners, err := x.clients(ctx)
 	if err != nil {
 		return nil, err
@@ -465,14 +482,28 @@ func (x *XUI) Reconcile(ctx context.Context, v *View, desired []Peer) (*Outcome,
 		}
 		want[p.ID] = p
 	}
-	// Managed clients that are not desired are removed; their keys and
-	// addresses are free for the desired ones.
+	// Managed clients that are not desired (all of them, or those listed)
+	// are removed; their keys and addresses are free for the desired ones.
 	freed := map[string]bool{}
 	var removes []string
-	for id, cur := range managed {
-		if _, ok := want[id]; !ok {
-			removes = append(removes, id)
-			freed[cur.Email] = true
+	if all {
+		for id, cur := range managed {
+			if _, ok := want[id]; !ok {
+				removes = append(removes, id)
+				freed[cur.Email] = true
+			}
+		}
+	} else {
+		seen := map[string]bool{}
+		for _, id := range remove {
+			if _, ok := want[id]; ok {
+				return nil, invalid("peer %s is both ensured and removed", id)
+			}
+			if cur := managed[id]; cur != nil && !seen[id] {
+				seen[id] = true
+				removes = append(removes, id)
+				freed[cur.Email] = true
+			}
 		}
 	}
 	var creates, updates []Peer

@@ -106,6 +106,7 @@ func TestFromValuesDefaults(t *testing.T) {
 		HandshakeInterval: 15 * time.Second,
 		UsageInterval:     60 * time.Second,
 		DriftInterval:     5 * time.Minute,
+		BatchWindow:       time.Second,
 		XUITimeout:        10 * time.Second,
 	}
 	if !reflect.DeepEqual(c, want) {
@@ -127,6 +128,7 @@ func TestFromValuesAllSet(t *testing.T) {
 		"USAGE_INTERVAL":     "1h",
 		"DRIFT_INTERVAL":     "30s",
 		"XUI_TIMEOUT":        "2m",
+		"BATCH_WINDOW":       "0",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +284,23 @@ func TestDurationBounds(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// BATCH_WINDOW may be 0 (no batching) and stays well below the Core's 20 s
+// wait for a command's result.
+func TestBatchWindow(t *testing.T) {
+	for _, ok := range []string{"0", "0s", "250ms", "5s"} {
+		c, err := FromValues(with("BATCH_WINDOW", ok))
+		want, _ := time.ParseDuration(ok)
+		if err != nil || c.BatchWindow != want {
+			t.Fatalf("BATCH_WINDOW=%s: %v %v", ok, c, err)
+		}
+	}
+	for _, bad := range []string{"-1ms", "5001ms", "10", "soon"} {
+		if _, err := FromValues(with("BATCH_WINDOW", bad)); err == nil || !strings.Contains(err.Error(), "BATCH_WINDOW: must be a duration between 0s and 5s") {
+			t.Fatalf("BATCH_WINDOW=%s: %v", bad, err)
+		}
 	}
 }
 

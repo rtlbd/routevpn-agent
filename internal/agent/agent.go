@@ -420,14 +420,27 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 			}
 		}
 	}()
-	go func() { // commands in order, one at a time
+	go func() { // commands in order; peer commands that arrive together are applied together
 		defer wg.Done()
+		var next *agentv1.ConnectResponse
 		for {
-			select {
-			case <-sctx.Done():
-				return
-			case c := <-cmds:
-				res := a.proc.handle(sctx, c)
+			c := next
+			if c == nil {
+				select {
+				case <-sctx.Done():
+					return
+				case c = <-cmds:
+				}
+			}
+			var batch []*agentv1.ConnectResponse
+			batch, next = a.gather(sctx, c, cmds)
+			var results []*agentv1.CommandResult
+			if len(batch) == 1 {
+				results = []*agentv1.CommandResult{a.proc.handle(sctx, batch[0])}
+			} else {
+				results = a.proc.handleBatch(sctx, batch)
+			}
+			for _, res := range results {
 				select {
 				case send <- &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Result{Result: res}}:
 				case <-sctx.Done():
@@ -467,6 +480,40 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 			return context.Cause(sctx)
 		}
 	}
+}
+
+// gather collects the peer commands (EnsurePeer, RevokePeer) that arrive
+// within BATCH_WINDOW of first, to be applied in one 3x-ui change: every
+// change of an inbound's clients resets the sessions of all of them. It
+// stops early at a command that cannot join (a Reconcile, or a second
+// command for a peer already in the batch), which it returns as next, to
+// be handled after the batch: commands keep their order.
+func (a *Agent) gather(ctx context.Context, first *agentv1.ConnectResponse, cmds <-chan *agentv1.ConnectResponse) (batch []*agentv1.ConnectResponse, next *agentv1.ConnectResponse) {
+	batch = []*agentv1.ConnectResponse{first}
+	pid, ok := batchable(first)
+	window := a.o.Config.BatchWindow
+	if !ok || window <= 0 {
+		return batch, nil
+	}
+	peers := map[string]bool{pid: true}
+	timer := time.NewTimer(window)
+	defer timer.Stop()
+	for len(batch) < maxBatchCommands {
+		select {
+		case <-ctx.Done():
+			return batch, nil
+		case <-timer.C:
+			return batch, nil
+		case c := <-cmds:
+			pid, ok := batchable(c)
+			if !ok || peers[pid] {
+				return batch, c
+			}
+			peers[pid] = true
+			batch = append(batch, c)
+		}
+	}
+	return batch, nil
 }
 
 // restartSlack absorbs the rounding of uptimes to whole seconds and the

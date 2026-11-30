@@ -37,8 +37,12 @@ checks, with nothing mocked:
    `engine_restarted` reconciliation, the tunnel recovers, and usage is not
    counted twice; an operator's own client survives every reconciliation;
 7. an Agent restart keeps its state;
-8. disconnecting removes the client and the tunnel stops passing traffic;
-9. the Agent's log holds no token or key and no error.
+8. two connects, and then two revocations, made together reach 3x-ui as one
+   change each (`BATCH_WINDOW`), and the first device's tunnel recovers
+   after the change's session reset;
+9. revoking the connection (as an administrator) removes the client and the
+   tunnel stops passing traffic;
+10. the Agent's log holds no token or key and no error.
 
 ## CI
 

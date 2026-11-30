@@ -20,6 +20,7 @@ so a typo cannot be silently ignored. Every command takes
 | `HANDSHAKE_INTERVAL` | `15s` | How often handshakes are reported (5s–10m). |
 | `USAGE_INTERVAL` | `60s` | How often traffic counters are reported (10s–1h). |
 | `DRIFT_INTERVAL` | `5m` | How often 3x-ui is compared with the applied state (30s–24h). |
+| `BATCH_WINDOW` | `1s` | How long peer commands are gathered and then applied to 3x-ui in one change (0–5s; `0` applies each at once). Every client change on a 3x-ui inbound resets the sessions of all its clients for about 15 s, once per change ([3x-ui.md](3x-ui.md)). |
 | `XUI_TIMEOUT` | `10s` | Timeout of one panel API call (1s–2m). |
 
 `routevpn-agent check` validates the file, the panel and the connection to
