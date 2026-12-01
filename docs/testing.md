@@ -51,6 +51,12 @@ and `make test-xui` on every pull request and push to `main`. Like
 routevpn-core, the jobs run on self-hosted runners labelled `docker-runner`
 by default (`runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}`);
 set the repository variable `RUNS_ON` (a JSON array) to use other runners.
+The release workflow (`release.yml`) uses `RELEASE_RUNS_ON`, then `RUNS_ON`,
+and by default the same self-hosted pool (since 2026-12-01, to avoid
+GitHub-hosted minutes). That pool also runs pull-request jobs and keeps Docker
+images, build cache and a shared tool cache between jobs, so an earlier pull
+request could poison what a release builds with; this is an accepted risk.
+Set `RELEASE_RUNS_ON` to `["ubuntu-latest"]` for a fresh GitHub-hosted VM.
 Runners need Docker, make, bash, curl, tar and sha256sum; Go is installed by
 `actions/setup-go`. The systemd unit check needs `systemd-analyze` and is
 skipped with a warning without it.
