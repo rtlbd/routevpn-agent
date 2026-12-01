@@ -10,10 +10,13 @@
 # refuses ("Feature not available"), which would fail the release.
 #
 # Runners: `runs-on` reads the repository variable RELEASE_RUNS_ON (JSON
-# array) and defaults to ["ubuntu-latest"], a fresh GitHub-hosted VM per run.
-# Never point it at runners that also run pull-request jobs: code from a pull
-# request could then re-tag an image between the scan and the push, or read
-# this job's token. Only the workflow's GITHUB_TOKEN is used (contents:
+# array), then RUNS_ON, and defaults to ["self-hosted","docker-runner"]: the
+# same ephemeral rtlbd/gh-runners pool as the other jobs, to avoid
+# GitHub-hosted minutes (decided 2026-12-01). That pool also runs pull-request
+# jobs and keeps each DinD daemon's images and build cache, and a shared tool
+# cache, between jobs, so a pull request could leave a poisoned base image or
+# tool behind for the release (the push still checks the scanned image IDs).
+# Set RELEASE_RUNS_ON to ["ubuntu-latest"] for a fresh GitHub-hosted VM. Only the workflow's GITHUB_TOKEN is used (contents:
 # write, packages: write; attestations: write and id-token: write for the
 # attestations).
 
@@ -36,7 +39,7 @@ env:
 jobs:
   release:
     name: Build, attest and publish
-    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
     timeout-minutes: 30
     permissions:
       contents: write
