@@ -24,11 +24,12 @@ func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 		if !usable(v, err) {
 			continue
 		}
-		hs, err := a.o.Engine.Handshakes(ctx, v)
+		hs, devices, err := a.o.Engine.Handshakes(ctx, v)
 		if err != nil {
 			a.log.Debug("reading handshakes failed", slog.String("error", err.Error()))
 			continue
 		}
+		a.observeDevices(devices)
 		a.mu.Lock()
 		epoch := a.counterEpoch
 		a.mu.Unlock()

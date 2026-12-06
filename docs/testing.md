@@ -48,7 +48,8 @@ checks, with nothing mocked:
    after the change's session reset;
 10. revoking the connection (as an administrator) removes the client and the
    tunnel stops passing traffic;
-11. the Agent's log holds no token or key and no error.
+11. the Agent's log holds no token or key, no error and no AmneziaWG
+    device failure.
 
 **The official client** (`test/awg/image.sh`) is built from the upstream
 sources at pinned commits: amneziawg-go v3.1.20261116 and amneziawg-tools

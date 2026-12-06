@@ -24,7 +24,7 @@ type Engine interface {
 	Reconcile(ctx context.Context, v *engine.View, desired []engine.Peer) (*engine.Outcome, error)
 	Apply(ctx context.Context, v *engine.View, ensure []engine.Peer, remove []string) (*engine.Outcome, error)
 	Clients(ctx context.Context) (map[string]*engine.Current, map[string]string, error)
-	Handshakes(ctx context.Context, v *engine.View) ([]engine.Handshake, error)
+	Handshakes(ctx context.Context, v *engine.View) ([]engine.Handshake, map[int]engine.DeviceEvent, error)
 }
 
 // replayTTL is how long a result is kept for a repeated command_id.

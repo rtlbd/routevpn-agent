@@ -344,7 +344,7 @@ func TestRealPanel(t *testing.T) {
 		defer func() { _, _ = x.Remove(ctx, a.ID) }()
 		var hs []Handshake
 		for range 20 { // the device picks the peer up asynchronously
-			hs, err = x.Handshakes(ctx, v)
+			hs, _, err = x.Handshakes(ctx, v)
 			if err == nil && len(hs) > 0 {
 				break
 			}
@@ -395,4 +395,94 @@ func TestRealPanelLargeReconcile(t *testing.T) {
 		t.Fatalf("remove: %+v %v", out, err)
 	}
 	t.Logf("removed %d peers in %s", n, time.Since(start))
+}
+
+// TestRealPanelDeviceDown: when 3x-ui cannot apply an inbound's clients to
+// its AmneziaWG device, it retries and logs the failure on every run of its
+// job, which Handshakes reports. (A taken port is the other cause, but
+// 3x-ui v3.12.0 does not fail on it reliably: see docs/3x-ui.md.)
+func TestRealPanelDeviceDown(t *testing.T) {
+	p := newPanel(t)
+	ctx := context.Background()
+	id := p.inbound(51920, "10.69.0.0/24", "")
+	x := NewXUI(p.c, map[string]int{"default": 51920})
+	v, err := x.Inspect(ctx)
+	if err != nil || len(v.Engines) != 1 {
+		t.Fatalf("inspect: %v %v", v, err)
+	}
+	a := peer(t, "default", 1, "10.69.0.2/32")
+	if _, err := x.Ensure(ctx, v, a); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = x.Remove(ctx, a.ID) }()
+
+	device := func(failed bool) DeviceEvent {
+		t.Helper()
+		var last map[int]DeviceEvent
+		for range 60 { // 3x-ui's AmneziaWG job runs every 10 s
+			_, devices, err := x.Handshakes(ctx, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last = devices
+			if d, ok := devices[id]; ok && d.Failed == failed {
+				return d
+			}
+			time.Sleep(time.Second)
+		}
+		t.Fatalf("no device event with failed=%v for inbound %d: %+v", failed, id, last)
+		return DeviceEvent{}
+	}
+	// The device runs with the Agent's client.
+	if d := device(false); !strings.Contains(d.Line, "started embedded interface") {
+		t.Fatalf("start: %+v", d)
+	}
+	// A client whose key 3x-ui accepts but cannot apply (an operator's
+	// mistake, made by hand) stops every later change from reaching the
+	// device: 3x-ui logs a failure on each run of its job.
+	bad := map[string]any{"client": map[string]any{"email": "rv-test-bad", "publicKey": "AAAA", "enable": true,
+		"allowedIPs": []string{"10.69.0.250/32"}}, "inboundIds": []int{id}}
+	p.api("/panel/api/clients/add", bad)
+	removed := false
+	defer func() {
+		if !removed {
+			_ = p.c.DeleteClient(context.Background(), "rv-test-bad")
+		}
+	}()
+	d := device(true)
+	if !strings.Contains(d.Error, "invalid public key") || !strings.Contains(d.Line, "WARNING") {
+		t.Fatalf("failure: %+v", d)
+	}
+	// It keeps failing, with a new line each time.
+	first := d.Line
+	for i := 0; d.Line == first; i++ {
+		if i == 30 {
+			t.Fatalf("no new failure line after 30 s: %+v", d)
+		}
+		time.Sleep(time.Second)
+		d = device(true)
+	}
+	if err := p.c.DeleteClient(ctx, "rv-test-bad"); err != nil {
+		t.Fatal(err)
+	}
+	removed = true
+	// A successful run logs nothing, so the failures stop: no new line
+	// for 25 s (two runs of the job, at least), or a start.
+	line, since := "", time.Now()
+	for start := time.Now(); time.Since(since) < 25*time.Second; time.Sleep(time.Second) {
+		if time.Since(start) > 90*time.Second {
+			t.Fatalf("still failing after removing the client: %s", line)
+		}
+		_, devices, err := x.Handshakes(ctx, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := devices[id]
+		if !d.Failed {
+			break
+		}
+		if d.Line != line {
+			line, since = d.Line, time.Now()
+		}
+	}
 }

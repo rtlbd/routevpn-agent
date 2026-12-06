@@ -1330,7 +1330,7 @@ func TestHandshakes(t *testing.T) {
 		{"inboundId": defInbound, "tag": "inbound-51820", "email": "rv-nope", "handshake": 7},
 		{"inboundId": defInbound, "tag": "inbound-51820", "email": "", "handshake": 8},
 	}
-	hs, err := x.Handshakes(context.Background(), v)
+	hs, _, err := x.Handshakes(context.Background(), v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1345,11 +1345,11 @@ func TestHandshakes(t *testing.T) {
 		t.Fatalf("%v", f.calls)
 	}
 	// No engines: nothing is reported.
-	if hs, err := x.Handshakes(context.Background(), &View{}); err != nil || len(hs) != 0 {
+	if hs, _, err := x.Handshakes(context.Background(), &View{}); err != nil || len(hs) != 0 {
 		t.Fatalf("%+v %v", hs, err)
 	}
 	f.status["/panel/api/server/amneziawglogs/10000"] = http.StatusServiceUnavailable
-	if hs, err := x.Handshakes(context.Background(), v); !errors.Is(err, ErrUnavailable) || hs != nil {
+	if hs, _, err := x.Handshakes(context.Background(), v); !errors.Is(err, ErrUnavailable) || hs != nil {
 		t.Fatalf("%+v %v", hs, err)
 	}
 }
@@ -1524,5 +1524,45 @@ func TestReconcileRecreatesExtras(t *testing.T) {
 	managed, _, err := x.Clients(ctx)
 	if err != nil || !managed[plain.ID].Extras || managed[dev.ID].Extras {
 		t.Fatalf("%+v %v", managed[plain.ID], err)
+	}
+}
+
+// Device events: the newest line per engine inbound, as 3x-ui v3.12.0
+// logs them (amneziawgnet/manager.go).
+func TestDeviceEvents(t *testing.T) {
+	f, x, v := twoEngines(t)
+	fail := func(at string, id int) string {
+		return fmt.Sprintf("%s WARNING - amneziawgnet: reconcile failed for inbound %d: amneziawgnet: bring up inbound %d: listen udp4 :51820: bind: address already in use", at, id, id)
+	}
+	f.events = []string{
+		fail("2026/12/06 15:25:10", defInbound),
+		"2026/12/06 15:25:05 INFO - amneziawgnet: something else about inbound 3",
+		fmt.Sprintf("2026/12/06 15:25:04 INFO - amneziawgnet: started embedded interface awg2 for inbound %d", altInbound),
+		fail("2026/12/06 15:25:00", altInbound), // older than the start
+		fail("2026/12/06 15:25:00", 99),         // not an engine inbound
+		fmt.Sprintf("2026/12/06 15:24:50 INFO - amneziawgnet: started embedded interface awg1 for inbound %d", defInbound),
+	}
+	_, devices, err := x.Handshakes(context.Background(), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int]DeviceEvent{
+		defInbound: {InboundID: defInbound, Failed: true, Line: f.events[0],
+			Error: fmt.Sprintf("amneziawgnet: bring up inbound %d: listen udp4 :51820: bind: address already in use", defInbound)},
+		altInbound: {InboundID: altInbound, Line: f.events[2]},
+	}
+	if !maps.Equal(devices, want) {
+		t.Fatalf("%+v", devices)
+	}
+	// Stopped (the inbound lost its last client) counts as not failing.
+	f.events = []string{fmt.Sprintf("2026/12/06 15:26:00 INFO - amneziawgnet: stopped embedded interface for removed inbound %d", defInbound), fail("2026/12/06 15:25:50", defInbound)}
+	_, devices, _ = x.Handshakes(context.Background(), v)
+	if d := devices[defInbound]; d.Failed || len(devices) != 1 {
+		t.Fatalf("%+v", devices)
+	}
+	// Inbound 3 is not inbound 30, nor 4 inbound 41.
+	f.events = []string{"2026/12/06 15:27:00 INFO - amneziawgnet: started embedded interface awg30 for inbound 30", fail("2026/12/06 15:26:59", 41)}
+	if _, devices, _ = x.Handshakes(context.Background(), v); len(devices) != 0 {
+		t.Fatalf("%+v", devices)
 	}
 }

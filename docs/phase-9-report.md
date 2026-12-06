@@ -84,6 +84,9 @@ rejected (control characters), and a token accepted as an argument.
   owner check).
 - A failed AmneziaWG interface is not detected as unhealthy: 3x-ui reports
   no per-inbound state, and its interface runs only while the inbound has
-  an enabled client.
+  an enabled client. *(2026-12-06: the Agent now supports 3x-ui v3.12.0
+  only and detects the failures 3x-ui logs; one case, a port already taken
+  when the first client is added, still goes unseen. See
+  [3x-ui.md](3x-ui.md#runtime-facts).)*
 - Not measured: whether bulk calls cause fewer session resets than single
   calls.

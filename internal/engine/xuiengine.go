@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -692,12 +693,58 @@ type Handshake struct {
 	Online    bool
 }
 
-// Handshakes reads the managed peers' latest handshakes. The panel returns
-// at most xui.MaxLogPeers rows, the most recent handshakes first.
-func (x *XUI) Handshakes(ctx context.Context, v *View) ([]Handshake, error) {
+// DeviceEvent is the newest line 3x-ui logged about one inbound's
+// AmneziaWG device: that it failed to come up or be updated, or that it
+// was started or stopped.
+//
+// 3x-ui v3.12.0 retries a failed device on every pass of its AmneziaWG job
+// (every 10 s) and logs each failure, so a failure that persists keeps
+// producing new lines. Its API has no per-inbound device state: the
+// "running" flag is true while any inbound's device runs, and false also
+// when an inbound has no enabled client.
+type DeviceEvent struct {
+	InboundID int
+	Failed    bool
+	// Line is the log line as logged; it starts with the time to the
+	// second, so a repeated failure is a new line.
+	Line string
+	// Error is what failed (for a failure).
+	Error string
+}
+
+var (
+	deviceFailed = regexp.MustCompile(`amneziawgnet: reconcile failed for inbound (\d+): (.*)$`)
+	deviceUp     = regexp.MustCompile(`amneziawgnet: (?:started embedded interface \S+ for inbound|stopped embedded interface for removed inbound) (\d+)\b`)
+)
+
+// deviceEvents returns the newest device event of each of the inbounds in
+// lines (newest first, as the panel returns them).
+func deviceEvents(lines []string, inbounds map[int]bool) map[int]DeviceEvent {
+	out := map[int]DeviceEvent{}
+	for _, l := range lines {
+		ev := DeviceEvent{Line: l}
+		if m := deviceFailed.FindStringSubmatch(l); m != nil {
+			ev.Failed, ev.Error = true, m[2]
+			ev.InboundID, _ = strconv.Atoi(m[1])
+		} else if m := deviceUp.FindStringSubmatch(l); m != nil {
+			ev.InboundID, _ = strconv.Atoi(m[1])
+		} else {
+			continue
+		}
+		if _, seen := out[ev.InboundID]; !seen && inbounds[ev.InboundID] {
+			out[ev.InboundID] = ev
+		}
+	}
+	return out
+}
+
+// Handshakes reads the managed peers' latest handshakes and the engines'
+// newest device events. The panel returns at most xui.MaxLogPeers rows,
+// the most recent handshakes first.
+func (x *XUI) Handshakes(ctx context.Context, v *View) ([]Handshake, map[int]DeviceEvent, error) {
 	logs, err := x.c.AmneziaWGLogs(ctx, xui.MaxLogPeers, "")
 	if err != nil {
-		return nil, classify(err)
+		return nil, nil, classify(err)
 	}
 	inbounds := map[int]bool{}
 	for _, e := range v.Engines {
@@ -711,5 +758,5 @@ func (x *XUI) Handshakes(ctx context.Context, v *View) ([]Handshake, error) {
 		}
 		out = append(out, Handshake{PeerID: id, InboundID: p.InboundID, UnixMilli: p.Handshake, Rx: p.Up, Tx: p.Down, Online: p.Online})
 	}
-	return out, nil
+	return out, deviceEvents(logs.Events, inbounds), nil
 }

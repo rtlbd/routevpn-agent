@@ -543,13 +543,16 @@ type AWGPeer struct {
 type AWGLogs struct {
 	Running bool      `json:"running"`
 	Peers   []AWGPeer `json:"peers"`
+	// Events are the panel's own log lines about AmneziaWG, newest first
+	// ("2026/12/06 15:25:10 WARNING - amneziawgnet: ...").
+	Events []string `json:"events"`
 }
 
 // MaxLogPeers is the most peers one amneziawglogs call returns.
 const MaxLogPeers = 10000
 
-// AmneziaWGLogs returns live peers (at most count, 1..MaxLogPeers),
-// optionally only those of one inbound tag.
+// AmneziaWGLogs returns live peers and AmneziaWG log lines (at most count
+// of each, 1..MaxLogPeers), optionally only those of one inbound tag.
 func (c *Client) AmneziaWGLogs(ctx context.Context, count int, tag string) (*AWGLogs, error) {
 	if count < 1 || count > MaxLogPeers {
 		count = MaxLogPeers

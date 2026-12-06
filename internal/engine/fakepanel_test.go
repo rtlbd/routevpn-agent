@@ -36,6 +36,7 @@ type fakePanel struct {
 	clients map[string]*fakeClient
 	order   []string // emails in creation order
 	logs    []map[string]any
+	events  []string // amneziawglogs events, newest first
 
 	// calls records "METHOD path" for every request.
 	calls []string
@@ -255,7 +256,13 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 				peers = append(peers, p)
 			}
 		}
-		f.reply(w, true, "", map[string]any{"running": true, "peers": peers})
+		events := []string{}
+		for _, e := range f.events {
+			if len(events) < n {
+				events = append(events, e)
+			}
+		}
+		f.reply(w, true, "", map[string]any{"running": true, "peers": peers, "events": events})
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

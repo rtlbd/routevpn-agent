@@ -619,6 +619,8 @@ def main():
           "no panel token, enrolment token or private key in the Agent's logs")
     errors = [l for l in logs.splitlines() if "level=ERROR" in l]
     check(not errors, f"no ERROR lines in the Agent's log ({len(errors)})")
+    devices = [l for l in logs.splitlines() if "AmneziaWG device" in l]
+    check(not devices, f"no AmneziaWG device failure reported ({len(devices)})")
     print("\n".join(l for l in logs.splitlines() if "level=WARN" in l)[:2000])
 
     print(f"\ne2e: {sum(1 for _, ok in results if ok)}/{len(results)} checks passed")

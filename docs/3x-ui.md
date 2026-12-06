@@ -118,7 +118,29 @@ Core's rules, or its subnets overlap another engine's.
   (`tx_bytes`). Verified end to end with a 2 MiB download. Counters live in
   the panel database and survive restarts; if one ever goes down, the Agent
   starts a new usage epoch so the Core never double counts.
-- Handshakes come from `server/amneziawglogs`.
+- Handshakes come from `server/amneziawglogs`, which also returns the
+  panel's newest log lines about AmneziaWG (`events`).
+- **Device failures.** 3x-ui's AmneziaWG job reconciles every inbound's
+  device every 10 s. When it cannot bring a device up or apply the
+  inbound's clients to it, it logs `amneziawgnet: reconcile failed for
+  inbound N: …` on every run and keeps the device as it was, so new
+  clients do not reach it. A successful run logs nothing; a start logs
+  `started embedded interface awgN for inbound N`. The Agent reads these
+  lines at every handshake interval: an engine whose inbound logged a
+  **new** failure line within the last `HANDSHAKE_INTERVAL` + 30 s counts
+  as failing (lines from before the Agent started are ignored). Every
+  engine failing makes the node **DOWN**, some of them **DEGRADED**: in
+  both cases the Core stops placing new devices on the node, and it
+  reconciles the node once it is healthy again. Checked against a real
+  panel (`TestRealPanelDeviceDown`) with a client whose key 3x-ui stores
+  but cannot apply (`invalid public key`).
+- **Known gap: a taken port.** On v3.12.0, when an inbound's UDP port is
+  already in use at the moment its first client is added, the device
+  sometimes starts without logging any failure and without listening on
+  that port (three of our four test runs); clients then cannot
+  connect and nothing in the API shows it. The Agent cannot detect this.
+  Keep the AmneziaWG ports free of other services, and check with
+  `ss -ulpn` on the node after adding an engine.
 - `x-ui setting -getApiToken -tokenName routevpn-agent -tokenScope admin`
   rotates the named token (older ones with that name stop working), so
   running the installer twice never piles up admin tokens.
