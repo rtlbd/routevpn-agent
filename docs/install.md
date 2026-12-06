@@ -1,7 +1,8 @@
 # Installing the Agent on a node
 
-A node is a Linux server (amd64 or arm64, systemd) that runs **3x-ui v3.10.0**
-with an AmneziaWG inbound. The Agent connects it to the RouteVPN Core: the
+A node is a Linux server (amd64 or arm64, systemd) that runs **3x-ui v3.12.0**
+with an AmneziaWG inbound, standalone: not a node of another 3x-ui and not
+managing other 3x-ui nodes. The Agent connects it to the RouteVPN Core: the
 Core decides which customer devices may connect, and the Agent creates and
 removes their clients in 3x-ui, reports handshakes, traffic and health, and
 repairs anything that drifts.
@@ -33,7 +34,8 @@ Core.
 Prepare 3x-ui once (in the panel or with `x-ui`):
 
 - change the default admin credentials (the installer refuses `admin/admin`);
-- create the AmneziaWG inbound (one subnet per inbound; IPv6 optional);
+- create the AmneziaWG inbound (one subnet per inbound; IPv6 optional;
+  kernel mode off);
 - bind the panel to loopback and turn the public subscription server off,
   or let the installer do it with `--secure-panel` (below).
 
@@ -70,7 +72,7 @@ service are replaced only at the end, after everything else succeeded):
    checks the copies against `SHA256SUMS`;
 2. creates the `routevpn-agent` system user, `/etc/routevpn-agent` (0750)
    and `/var/lib/routevpn-agent` (0700);
-3. finds 3x-ui, checks it is v3.10.0, detects the panel port and base path,
+3. finds 3x-ui, checks it is v3.12.0, detects the panel port and base path,
    and creates a 3x-ui API token named `routevpn-agent` straight into
    `/etc/routevpn-agent/xui-token` (0600, owned by the Agent; never printed);
 4. with `--secure-panel` only: binds the panel to 127.0.0.1, turns the
@@ -115,6 +117,17 @@ token needed). It keeps the configuration, the panel token and the node's
 identity, and restarts the service. To change the configuration, pass the
 options with `--reconfigure` (options that would otherwise be ignored are
 refused).
+
+### From an Agent that managed 3x-ui v3.10.0
+
+This release manages 3x-ui v3.12.0 only. Upgrade 3x-ui to exactly that
+version first: `x-ui legacy` asks for a version and installs it (enter
+`3.12.0`), while `x-ui update` installs the latest release, which the Agent
+refuses unless it is v3.12.0. Then run this release's `install.sh`: it
+refuses a 3x-ui of another version. Between the
+two steps the running Agent refuses the new panel and reports the node
+down; nothing is changed in 3x-ui, and connected devices keep working.
+After the upgrade, `routevpn-agent check` must pass.
 
 ## Uninstalling
 

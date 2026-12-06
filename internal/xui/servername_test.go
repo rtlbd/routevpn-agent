@@ -39,7 +39,7 @@ func domainPanel(t *testing.T) (*httptest.Server, *x509.CertPool) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
-		reply(w, true, "", map[string]any{"panelVersion": "3.10.0"})
+		reply(w, true, "", map[string]any{"panelVersion": "3.12.0"})
 	}))
 	srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12}
 	srv.StartTLS()
@@ -54,7 +54,7 @@ func TestServerNameForAnHTTPSPanelWithADomain(t *testing.T) {
 	url := srv.URL // https://127.0.0.1:port
 	c, _ := New(url, "t", 2*time.Second, testOwner(), WithServerName("panel.example", roots))
 	st, err := c.Status(context.Background())
-	if err != nil || st.PanelVersion != "3.10.0" {
+	if err != nil || st.PanelVersion != "3.12.0" {
 		t.Fatalf("status %+v, %v", st, err)
 	}
 

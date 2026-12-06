@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end test: the real Agent with the real RouteVPN Core and a real
-3x-ui v3.10.0 node, and a real AmneziaWG client (a second 3x-ui).
+3x-ui v3.12.0 node, and real AmneziaWG clients: a second 3x-ui, and the
+official Linux client (amneziawg-go with awg-quick) run on the configuration
+the Core issues, as issued.
 
     test/e2e/run.sh          (sets up the environment and runs this)
 
@@ -10,12 +12,15 @@ Topology (Docker):
   rv-e2e-agent   routevpn-agent in the node's network namespace (as on a
                  real node), talking to the panel on 127.0.0.1
   rv-e2e-client  3x-ui with an AmneziaWG outbound: the customer's device
-  rv-e2e-sink    an HTTP server (10.250.0.30) reached through the tunnel
+  rv-e2e-awg     the official AmneziaWG client (10.250.0.40): a second device
+  rv-e2e-sink    an HTTP server (10.250.0.30) reached through the tunnel; also
+                 on rv-e2e-far, a network only the node reaches besides it
 
 Steps: enrol the node with a token from the Core's admin API; a verified
 customer with a subscription connects a device; the Agent creates the peer
 in 3x-ui; the client handshakes and moves data through the tunnel; the Core
-records the session and the usage; drift (a client deleted by hand) and a
+records the session and the usage; the official client brings the Core's
+configuration up with awg-quick and moves data through the tunnel; drift (a client deleted by hand) and a
 3x-ui restart are repaired by reconciliation; peer commands that arrive
 together reach 3x-ui as one change; revoking a connection removes the peer.
 Nothing here is mocked.
@@ -46,6 +51,7 @@ PROJECT = os.environ["COMPOSE_PROJECT_NAME"]
 CORE_DIR = os.environ["CORE_DIR"]
 AGENT_IMAGE = os.environ["AGENT_IMAGE"]  # the Agent's release image (Dockerfile)
 XUI_IMAGE = os.environ["XUI_IMAGE"]
+AWG_IMAGE = os.environ["AWG_IMAGE"]    # the official AmneziaWG client (test/awg/image.sh)
 WORK = os.environ["E2E_WORK"]
 CURL = "curlimages/curl:8.17.0"
 # Container names and the tunnel network's /24 can be changed so that two
@@ -56,7 +62,8 @@ if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", PREFIX) or not re.fullmatch(r"10
     raise SystemExit("e2e: E2E_PREFIX must be a short lowercase name and E2E_NET like 10.250.0")
 NET = f"{PREFIX}-tun"
 NODE, AGENT, CLIENT, SINK = f"{PREFIX}-node", f"{PREFIX}-agent", f"{PREFIX}-client", f"{PREFIX}-sink"
-NODE_IP, CLIENT_IP, SINK_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f"{NET_BASE}.30"
+OFFICIAL, FAR = f"{PREFIX}-awg", f"{PREFIX}-far"
+NODE_IP, CLIENT_IP, SINK_IP, OFFICIAL_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f"{NET_BASE}.30", f"{NET_BASE}.40"
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
 AGENT_UID = 64917  # the Agent's user in the test: unused on the host
@@ -275,10 +282,13 @@ def restart_reported(mark, after):
 def main():
     os.makedirs(WORK, exist_ok=True)
     step("setup: networks, the node's and the client's 3x-ui, the HTTP sink")
-    for c in (AGENT, CLIENT, SINK, NODE):
+    for c in (AGENT, CLIENT, OFFICIAL, SINK, NODE):
         sh("docker", "rm", "-f", c, check_rc=False)
-    sh("docker", "network", "rm", NET, check_rc=False)
+    for n in (NET, FAR):
+        sh("docker", "network", "rm", n, check_rc=False)
     sh("docker", "network", "create", "--subnet", f"{NET_BASE}.0/24", NET)
+    # Docker picks the far network's subnet, so parallel runs do not collide.
+    sh("docker", "network", "create", "--internal", FAR)
     start_panel(NODE, NODE_IP, extra_net=f"{PROJECT}_agents")
     start_panel(CLIENT, CLIENT_IP)
     sh("docker", "rm", "-f", SINK, check_rc=False)
@@ -290,6 +300,13 @@ def main():
         f.write("hello\n")
     sh("docker", "run", "-d", "--name", SINK, "--network", NET, "--ip", SINK_IP, "-v", f"{WORK}/www:/www:ro",
        "python:3.13-alpine", "python", "-m", "http.server", "8000", "-d", "/www")
+    # On the far network the sink stands for the internet: the official
+    # client's awg-quick keeps its local network (10.x.0.0/24) off the
+    # tunnel, as WireGuard clients do, so only an address beyond it shows
+    # that traffic goes through the tunnel.
+    sh("docker", "network", "connect", FAR, SINK)
+    sh("docker", "network", "connect", FAR, NODE)
+    far_sink_ip = json.loads(sh("docker", "inspect", SINK))[0]["NetworkSettings"]["Networks"][FAR]["IPAddress"]
     inbound = panel(NODE, "POST", "/panel/api/inbounds/add", {
         "enable": True, "remark": "routevpn", "listen": "", "port": 51820, "protocol": "amneziawg",
         "settings": {"server": {"subnetIp": "10.70.0.0", "subnetCidr": 24, "ipv6Enabled": True, "ipv6Subnet": V6,
@@ -300,10 +317,11 @@ def main():
     # Test only: let tunnel traffic reach the sink (the default template
     # blocks private destinations).
     tpl = json.loads(panel(NODE, "POST", "/panel/api/xray/"))["xraySetting"]
-    tpl["routing"]["rules"].insert(1, {"type": "field", "ip": [SINK_IP + "/32"], "outboundTag": "direct"})
+    sinks = [SINK_IP + "/32", far_sink_ip + "/32"]
+    tpl["routing"]["rules"].insert(1, {"type": "field", "ip": sinks, "outboundTag": "direct"})
     for o in tpl["outbounds"]:
         if o.get("tag") == "direct" and "finalRules" in o.get("settings", {}):
-            o["settings"]["finalRules"].insert(0, {"action": "allow", "ip": [SINK_IP + "/32"]})
+            o["settings"]["finalRules"].insert(0, {"action": "allow", "ip": sinks})
     panel(NODE, "POST", "/panel/api/xray/update", form=json.dumps(tpl))
 
     step("Core: superadmin, node, IP pools, enrolment token")
@@ -351,7 +369,7 @@ def main():
            *volumes, AGENT_IMAGE]
     out = subprocess.run(run + ["check", "--config", "/etc/routevpn-agent/agent.conf"], capture_output=True, text=True).stdout
     print(out)
-    check("reachable, version 3.10.0, settings safe" in out and 'engine "default": inbound port 51820, 10.70.0.0/24, fd70::/120' in out
+    check("reachable, version 3.12.0, settings safe" in out and 'engine "default": inbound port 51820, 10.70.0.0/24, fd70::/120' in out
           and "node gateway nodegw:9443: TLS 1.3" in out, "routevpn-agent check: panel, engine and gateway")
     out = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/etc/routevpn-agent/token"],
                          capture_output=True, text=True)
@@ -430,6 +448,76 @@ def main():
     rx = sum(d["rx_bytes"] for d in u["daily"])
     tx = sum(d["tx_bytes"] for d in u["daily"])
     check(tx >= len(blob) and rx < tx, f"usage: tx {tx} bytes to the client (>= 2 MiB), rx {rx} from it: directions right")
+
+    step("the official AmneziaWG client (amneziawg-go, awg-quick) on the Core's configuration as issued")
+    priv2, pub2 = keypair()
+    dev2 = api("POST", "/api/v1/devices", cust, {"name": "Desktop", "platform": "linux", "public_key": pub2})["id"]
+    conn2 = wait("an eligible server", lambda: api("POST", "/api/v1/vpn/connect", cust, {"device_id": dev2, "region_code": region}), 60, 2)["id"]
+    view2 = wait("the connection to become active", lambda: (lambda v: v if v["status"] == "active" else None)(
+        api("GET", f"/api/v1/vpn/connections/{conn2}", cust)), 60)
+    text = view2["config"]["text"]
+    check(text.startswith("[Interface]\n") and "PrivateKey" not in text, "the Core's configuration file, without a private key")
+    # What the customer's app does: put the device's private key in.
+    conf = text.replace("[Interface]\n", f"[Interface]\nPrivateKey = {priv2}\n", 1)
+    v4, v6 = [a.strip() for a in view2["config"]["address"].split(",")]
+    # A kernel booted without IPv6 (ipv6.disable=1) cannot take the IPv6
+    # half: there, as a customer on such a system would have to, the test
+    # drops it, and says so. Everywhere else the file is used as issued.
+    ipv6 = os.path.exists("/proc/sys/net/ipv6")
+    if not ipv6:
+        lines = conf.splitlines(keepends=True)
+        conf = conf.replace(f"Address = {v4}, {v6}\n", f"Address = {v4}\n").replace("AllowedIPs = 0.0.0.0/0, ::/0\n", "AllowedIPs = 0.0.0.0/0\n")
+        check(len(conf.splitlines()) == len(lines) and v6 not in conf and "::/0" not in conf,
+              "this kernel has no IPv6 (ipv6.disable=1): the configuration's IPv6 address and route are left out")
+    conf_dir = os.path.join(WORK, "awg")
+    os.makedirs(conf_dir, mode=0o700)
+    old = os.umask(0o077)
+    try:
+        with open(os.path.join(conf_dir, "awg0.conf"), "w") as f:
+            f.write(conf)
+    finally:
+        os.umask(old)
+    sh("docker", "rm", "-f", OFFICIAL, check_rc=False)
+    # awg-quick sets net.ipv4.conf.all.src_valid_mark (in the container's
+    # own network namespace), so /proc/sys must be writable there; IPv6 is
+    # turned on for the configuration's IPv6 address (Docker turns it off
+    # in containers on IPv4-only networks).
+    sh("docker", "run", "-d", "--name", OFFICIAL, "--network", NET, "--ip", OFFICIAL_IP, "--cap-add", "NET_ADMIN",
+       "--device", "/dev/net/tun", "--security-opt", "systempaths=unconfined",
+       *(["--sysctl", "net.ipv6.conf.all.disable_ipv6=0"] if ipv6 else []),
+       "-v", f"{conf_dir}:/etc/amnezia/amneziawg:ro", AWG_IMAGE,
+       "sh", "-c", "awg-quick up awg0 && exec sleep infinity")
+
+    def official(*cmd):
+        return subprocess.run(["docker", "exec", OFFICIAL, *cmd], capture_output=True, text=True)
+    up = wait("awg-quick to bring the interface up", lambda: official("awg", "show", "awg0", "public-key").returncode == 0 or None, 30)
+    check(up and official("awg", "show", "awg0", "public-key").stdout.strip() == pub2, "awg-quick brought the configuration up (amneziawg-go)")
+    addrs = official("ip", "-o", "addr", "show", "dev", "awg0").stdout
+    check(f"inet {v4} " in addrs and (f"inet6 {v6} " in addrs or not ipv6),
+          f"the interface has the configuration's addresses ({v4}{', ' + v6 if ipv6 else ''})")
+    dns = official("cat", "/run/resolvconf-awg0").stdout
+    check(all(f"nameserver {d}" in dns for d in view2["config"]["dns"]), "awg-quick handed the configuration's DNS servers to resolvconf")
+
+    def far(path, max_time=10):
+        return official("curl", "-s", "--max-time", str(max_time), "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
+                        f"http://{far_sink_ip}:8000/{path}").stdout.strip()
+    r = wait("HTTP through the official client's tunnel", lambda: (lambda s: s if s.startswith("200 ") else None)(far("hello.txt")), 60, 2)
+    check(r == "200 6", "HTTP through the official client's tunnel, to an address only the node reaches")
+    hs = official("awg", "show", "awg0", "latest-handshakes").stdout.split()
+    check(len(hs) == 2 and hs[0] == view2["config"]["server_public_key"] and int(hs[1]) > 0, "the official client completed a handshake with the node")
+    r = far("blob", 30)
+    rx = official("awg", "show", "awg0", "transfer").stdout.split()
+    check(r == f"200 {len(blob)}" and len(rx) == 3 and int(rx[1]) >= len(blob),
+          f"2 MiB downloaded through the official client's tunnel ({r}; received {rx[1] if len(rx) == 3 else '?'} bytes)")
+    api("POST", f"/api/v1/admin/peers/{conn2}/revoke", admin)
+    wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn2}", cust)["status"] == "revoked", 60)
+    check(f"rv-{conn2}" not in managed_clients(), "revoking it removed the official client's peer from 3x-ui")
+    check(not far("hello.txt", 5).startswith("200 "), "the official client's tunnel no longer passes traffic")
+    sh("docker", "rm", "-f", OFFICIAL)
+    shutil.rmtree(conf_dir)
+    # The removal of the second peer resets the first device's session too.
+    wait("the first device's tunnel after the change", lambda: via_tunnel("hello.txt").startswith("200 "), 60, 2)
+    check(True, "the first device's tunnel recovers after the change")
 
     step("drift: a managed client deleted by hand comes back")
     other_pub = keypair()[1]
@@ -527,7 +615,8 @@ def main():
     step("logs")
     logs = agent_logs()
     tok = open(os.path.join(WORK, f"{NODE}.token")).read().strip()
-    check(tok not in logs and token not in logs and priv not in logs, "no panel token, enrolment token or private key in the Agent's logs")
+    check(tok not in logs and token not in logs and priv not in logs and priv2 not in logs,
+          "no panel token, enrolment token or private key in the Agent's logs")
     errors = [l for l in logs.splitlines() if "level=ERROR" in l]
     check(not errors, f"no ERROR lines in the Agent's log ({len(errors)})")
     print("\n".join(l for l in logs.splitlines() if "level=WARN" in l)[:2000])
@@ -545,6 +634,7 @@ if __name__ == "__main__":
         raise
     finally:
         if os.environ.get("E2E_KEEP") != "1":
-            for c in (AGENT, CLIENT, SINK, NODE):
+            for c in (AGENT, CLIENT, OFFICIAL, SINK, NODE):
                 subprocess.run(["docker", "rm", "-f", c], capture_output=True)
-            subprocess.run(["docker", "network", "rm", NET], capture_output=True)
+            for n in (NET, FAR):
+                subprocess.run(["docker", "network", "rm", n], capture_output=True)

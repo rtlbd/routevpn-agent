@@ -1,5 +1,5 @@
 # End-to-end test of the Agent with the real RouteVPN Core (test/e2e): the
-# Core's Compose stack built from routevpn-core, a real 3x-ui v3.10.0 node
+# Core's Compose stack built from routevpn-core, a real 3x-ui v3.12.0 node
 # with the Agent, and a real AmneziaWG client. See docs/testing.md.
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and

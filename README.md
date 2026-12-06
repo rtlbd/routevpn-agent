@@ -1,7 +1,7 @@
 # RouteVPN Agent
 
 The node agent of [RouteVPN](https://github.com/rtlbd/routevpn-core): it
-connects a server running **3x-ui v3.10.0** with AmneziaWG to the RouteVPN
+connects a server running **3x-ui v3.12.0** with AmneziaWG to the RouteVPN
 Core. The Core decides which customer devices may connect; the Agent creates
 and removes their clients in 3x-ui, reports health, handshakes and traffic,
 and repairs drift. One static binary, systemd, no Docker, no open ports.
@@ -11,7 +11,7 @@ and repairs drift. One static binary, systemd, no Docker, no open ports.
 On the Core: create the node, set its IP pools and issue an enrolment token
 ([docs/install.md](docs/install.md#1-on-the-core-the-operator)).
 
-On the node (3x-ui v3.10.0 with an AmneziaWG inbound), from a release
+On the node (3x-ui v3.12.0 with an AmneziaWG inbound), from a release
 directory:
 
 ```sh
@@ -46,6 +46,6 @@ Each release is also a container image, `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z`
 ```sh
 make help        # targets
 make test        # unit tests (race)
-make test-xui    # against a real 3x-ui v3.10.0 (Docker)
+make test-xui    # against a real 3x-ui v3.12.0 (Docker)
 make test-e2e    # with a running Core (docs/testing.md)
 ```

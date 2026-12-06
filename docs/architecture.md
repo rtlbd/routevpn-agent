@@ -7,7 +7,7 @@
   routevpn-agent (systemd, user routevpn-agent)
         │  HTTP + API token, 127.0.0.1 only
         ▼
-  3x-ui v3.10.0 ── AmneziaWG inbounds ── customer devices
+  3x-ui v3.12.0 ── AmneziaWG inbounds ── customer devices
 ```
 
 One static Go binary, no Docker, no inbound ports. The Agent only dials

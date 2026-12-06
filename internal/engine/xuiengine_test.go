@@ -130,8 +130,9 @@ func TestInspectFatal(t *testing.T) {
 		want     string // "" = not fatal
 	}{
 		"old version":         {"3.9.9", nil, "3x-ui 3.9.9 is not supported"},
-		"newer version":       {"3.10.1", nil, "not supported"},
-		"v-prefixed version":  {"v3.10.0", nil, "not supported"},
+		"newer version":       {"3.12.1", nil, "not supported"},
+		"previous version":    {"3.10.0", nil, "3x-ui 3.10.0 is not supported"},
+		"v-prefixed version":  {"v3.12.0", nil, "not supported"},
 		"empty version":       {"<empty>", nil, "not supported"},
 		"web on all":          {"", map[string]any{"webListen": ""}, "listens on all interfaces"},
 		"web on 0.0.0.0":      {"", map[string]any{"webListen": "0.0.0.0"}, "listens on \"0.0.0.0\""},
@@ -186,6 +187,74 @@ func TestInspectFatal(t *testing.T) {
 				t.Fatal("settings read on an unsupported version")
 			}
 		})
+	}
+}
+
+// A panel in 3x-ui's multi-node mode has another manager: it is refused
+// before its inbounds are read.
+func TestInspectMultiNode(t *testing.T) {
+	cases := map[string]struct {
+		nodes  []map[string]any
+		tokens []map[string]any
+		want   string // "" = not fatal
+	}{
+		"manages a node": {nodes: []map[string]any{{"id": 1, "name": "de-1", "address": "de1.example.com"}},
+			want: "manages 1 other 3x-ui node"},
+		"node-sync token": {tokens: []map[string]any{{"name": "master", "enabled": true, "scope": "node-sync"}},
+			want: `API token "master" has scope node-sync`},
+		"node-admin token": {tokens: []map[string]any{{"name": "m2", "enabled": true, "scope": "node-admin"}},
+			want: "scope node-admin"},
+		"disabled node-sync token": {tokens: []map[string]any{{"name": "old", "enabled": false, "scope": "node-sync"}}},
+		"monitor token":            {tokens: []map[string]any{{"name": "grafana", "enabled": true, "scope": "monitor"}}},
+		"another admin token":      {tokens: []map[string]any{{"name": "ops", "enabled": true, "scope": "admin"}}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f, c := newFakePanel(t)
+			f.inbounds = []map[string]any{awgInbound(3, 51820, "10.8.1.0/24", "")}
+			if tc.nodes != nil {
+				f.nodes = tc.nodes
+			}
+			f.tokens = append(f.tokens, tc.tokens...)
+			v, err := NewXUI(c, nil).Inspect(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if v.Fatal != "" || len(v.Engines) != 1 {
+					t.Fatalf("%+v", v)
+				}
+				return
+			}
+			if !strings.Contains(v.Fatal, tc.want) || len(v.Engines) != 0 || f.called("GET /panel/api/inbounds/list") != 0 {
+				t.Fatalf("%+v, want %q", v, tc.want)
+			}
+		})
+	}
+	// The checks themselves failing is an error, not a verdict.
+	for _, path := range []string{"/panel/api/nodes/list", "/panel/api/setting/apiTokens"} {
+		f, c := newFakePanel(t)
+		f.inbounds = []map[string]any{awgInbound(3, 51820, "10.8.1.0/24", "")}
+		f.status[path] = http.StatusInternalServerError
+		if v, err := NewXUI(c, nil).Inspect(context.Background()); err == nil {
+			t.Fatalf("%s down: %+v", path, v)
+		}
+	}
+}
+
+// An inbound that runs on another node is never one of this node's engines.
+func TestInspectIgnoresRemoteInbounds(t *testing.T) {
+	f, c := newFakePanel(t)
+	remote := awgInbound(7, 51830, "10.9.0.0/24", "")
+	remote["nodeId"] = 2
+	f.inbounds = []map[string]any{remote, awgInbound(defInbound, defPort, "10.8.1.0/24", "")}
+	v, err := NewXUI(c, nil).Inspect(context.Background())
+	if err != nil || v.Fatal != "" || len(v.Problems) != 0 || len(v.Engines) != 1 || v.Engines[DefaultID].InboundID != defInbound {
+		t.Fatalf("%+v %v", v, err)
+	}
+	v, err = NewXUI(c, map[string]int{"far": 51830}).Inspect(context.Background())
+	if err != nil || len(v.Engines) != 0 || !hasProblem(v, `engine "far": no AmneziaWG inbound on port 51830`) {
+		t.Fatalf("%+v %v", v, err)
 	}
 }
 
@@ -279,6 +348,7 @@ func TestBuildInfoRejections(t *testing.T) {
 		want string
 	}{
 		"disabled":            {func(in, s map[string]any) { in["enable"] = false }, "the inbound is disabled"},
+		"kernel mode":         {func(in, s map[string]any) { s["kernelMode"] = true }, "kernel mode, where its traffic bypasses Xray"},
 		"settings garbage":    {func(in, s map[string]any) { in["settings"] = "not json" }, "settings"},
 		"no server block":     {func(in, s map[string]any) { in["settings"] = map[string]any{"clients": []any{}} }, "no server settings"},
 		"key not base64":      {func(in, s map[string]any) { s["publicKey"] = "not base64!" }, "server public key is not a 32-byte"},
@@ -518,7 +588,8 @@ func checkStored(t *testing.T, f *fakePanel, p Peer, inbound int) {
 		t.Fatalf("%s not in the panel", Email(p.ID))
 	}
 	if c.SubID != p.ID || c.PublicKey != KeyString(p.PublicKey) || !slices.Equal(c.AllowedIPs, IPStrings(p.AllowedIPs)) || !c.Enable ||
-		c.TotalGB != 0 || c.ExpiryTime != 0 || c.LimitIP != 0 || c.Comment != comment || !slices.Equal(c.InboundIDs, []int{inbound}) {
+		c.TotalGB != 0 || c.ExpiryTime != 0 || c.LimitIP != 0 || c.Comment != comment || !slices.Equal(c.InboundIDs, []int{inbound}) ||
+		c.Devices != "" || c.Forwarded != "" || c.PSK != "" {
 		t.Fatalf("stored %+v", c)
 	}
 }
@@ -600,6 +671,37 @@ func TestEnsureAddNoopUpdateMove(t *testing.T) {
 		t.Fatalf("multi-inbound: %v %v %v", created, err, f.mutating())
 	}
 	checkStored(t, f, moved, altInbound)
+
+	// Fields the Agent never sets were added by hand: an update keeps them
+	// (v3.12.0 keeps omitted fields), so the client is created again.
+	for name, mut := range map[string]func(c *fakeClient){
+		"device": func(c *fakeClient) {
+			c.Devices = `[{"id":"x","name":"Phone","publicKey":"k","allowedIPs":["10.9.0.9/32"]}]`
+		},
+		"forwarding": func(c *fakeClient) { c.Forwarded = "80,443" },
+		"psk":        func(c *fakeClient) { c.PSK = KeyString(testKey(5)) },
+	} {
+		f.mu.Lock()
+		mut(f.clients[Email(p.ID)])
+		f.mu.Unlock()
+		f.resetCalls()
+		created, err = x.Ensure(ctx, v, moved)
+		if err != nil || !created {
+			t.Fatalf("extras %s: %v %v", name, created, err)
+		}
+		if got := f.mutating(); !slices.Equal(got, []string{"POST /panel/api/clients/del/" + Email(p.ID), "POST /panel/api/clients/add"}) {
+			t.Fatalf("extras %s: %v", name, got)
+		}
+		checkStored(t, f, moved, altInbound)
+	}
+	// An empty device list is no extra.
+	f.mu.Lock()
+	f.clients[Email(p.ID)].Devices = "[]"
+	f.mu.Unlock()
+	f.resetCalls()
+	if created, err = x.Ensure(ctx, v, moved); err != nil || created || len(f.mutating()) != 0 {
+		t.Fatalf("empty devices: %v %v %v", created, err, f.mutating())
+	}
 }
 
 func TestEnsureRefusesBeforeAnyPanelCall(t *testing.T) {
@@ -677,6 +779,18 @@ func TestEnsureVerifyFailures(t *testing.T) {
 	t.Run("stored disabled on add", func(t *testing.T) {
 		f, x, v := twoEngines(t)
 		f.onAdd = func(c *fakeClient) { c.Enable = false }
+		p := mustPeer(t, 1, "default", "10.8.1.2/32")
+		created, err := x.Ensure(ctx, v, p)
+		if !errors.Is(err, ErrPrecondition) || !created || !strings.Contains(err.Error(), "did not store the client as sent") {
+			t.Fatalf("%v %v", created, err)
+		}
+		if f.client(Email(p.ID)) != nil {
+			t.Fatal("left behind")
+		}
+	})
+	t.Run("stored with a device on add", func(t *testing.T) {
+		f, x, v := twoEngines(t)
+		f.onAdd = func(c *fakeClient) { c.Devices = `[{"id":"d"}]` }
 		p := mustPeer(t, 1, "default", "10.8.1.2/32")
 		created, err := x.Ensure(ctx, v, p)
 		if !errors.Is(err, ErrPrecondition) || !created || !strings.Contains(err.Error(), "did not store the client as sent") {
@@ -1374,5 +1488,41 @@ func TestApply(t *testing.T) {
 	f.resetCalls()
 	if _, err := x.Apply(ctx, v, []Peer{same}, []string{same.ID}); !errors.Is(err, ErrInvalid) || len(f.mutating()) != 0 {
 		t.Fatalf("ensured and removed: %v %v", err, f.mutating())
+	}
+}
+
+// A managed client with fields added by hand (an extra WireGuard device,
+// forwarded ports) is deleted and created again by a reconciliation: an
+// update keeps fields it does not send.
+func TestReconcileRecreatesExtras(t *testing.T) {
+	f, x, v := twoEngines(t)
+	ctx := context.Background()
+	plain := mustPeer(t, 1, "default", "10.8.1.2/32")
+	dev := mustPeer(t, 2, "default", "10.8.1.3/32")
+	fwd := mustPeer(t, 3, "alt", "10.9.0.3/32")
+	f.putPeer(plain, defInbound)
+	f.putPeer(dev, defInbound).Devices = `[{"id":"d1","name":"Phone","publicKey":"x","allowedIPs":["10.8.1.99/32"]}]`
+	f.putPeer(fwd, altInbound).Forwarded = "8080"
+	f.resetCalls()
+	out, err := x.Reconcile(ctx, v, []Peer{plain, dev, fwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Created != 2 || out.Updated != 0 || out.Removed != 0 || len(out.Failed) != 0 || len(out.Applied) != 3 {
+		t.Fatalf("%+v", out)
+	}
+	if !slices.Equal(out.Recreated, []string{dev.ID, fwd.ID}) {
+		t.Fatalf("recreated %v", out.Recreated)
+	}
+	if f.bulkDels[0] != 2 || f.bulkCreates[0] != 2 {
+		t.Fatalf("bulk calls %v %v", f.bulkDels, f.bulkCreates)
+	}
+	checkStored(t, f, dev, defInbound)
+	checkStored(t, f, fwd, altInbound)
+	// The managed client view reports the extras.
+	f.putPeer(plain, defInbound).PSK = KeyString(testKey(3))
+	managed, _, err := x.Clients(ctx)
+	if err != nil || !managed[plain.ID].Extras || managed[dev.ID].Extras {
+		t.Fatalf("%+v %v", managed[plain.ID], err)
 	}
 }

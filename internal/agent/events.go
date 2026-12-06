@@ -177,7 +177,7 @@ func (a *Agent) Drift(ctx context.Context) ([]string, error) {
 		if _, known := v.Engines[ap.Engine]; !known {
 			continue // its engine is left out: nothing to compare against
 		}
-		if c == nil || len(c.InboundIDs) != 1 || inboundEngine[c.InboundIDs[0]] != ap.Engine || !c.Enable || !c.Unlimited {
+		if c == nil || len(c.InboundIDs) != 1 || inboundEngine[c.InboundIDs[0]] != ap.Engine || !c.Enable || !c.Unlimited || c.Extras {
 			out = append(out, id)
 		}
 	}

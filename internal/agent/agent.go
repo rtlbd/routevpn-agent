@@ -523,9 +523,9 @@ const restartSlack = 5
 // observeRestart records v and tells whether the panel's data plane
 // restarted since the last view: Xray started later than before or came
 // back up. 3x-ui restarts Xray with its service and also to apply client
-// and inbound changes (within its 30 s check; verified with v3.10.0), the
-// Agent's own included, so a restart is also reported after changes; the
-// Core's reconciliation is idempotent. Comparing start times,
+// and inbound changes (within its 30 s check; verified with v3.10.0 and
+// v3.12.0), the Agent's own included, so a restart is also reported after
+// changes; the Core's reconciliation is idempotent. Comparing start times,
 // not uptimes, also catches a restart while the panel was unreachable for
 // longer than Xray's old uptime. (3x-ui's embedded AmneziaWG interfaces
 // are no signal: one runs only while its inbound has an enabled client.)

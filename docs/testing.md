@@ -3,8 +3,8 @@
 | Command | What | Needs |
 |---|---|---|
 | `make test` | unit tests with the race detector | Go |
-| `make test-xui` | the adapter against the official 3x-ui v3.10.0 release (`internal/engine/xui_integration_test.go`) | Docker; downloads 3x-ui and checks its sha256 (or `XUI_DIR=` an extracted release) |
-| `make test-e2e` | the whole Agent with the real Core, 3x-ui and a real AmneziaWG client (`test/e2e/run.py`) | Docker, Python 3 with `cryptography`, a running Core stack |
+| `make test-xui` | the adapter against the official 3x-ui v3.12.0 release (`internal/engine/xui_integration_test.go`) | Docker; downloads 3x-ui and checks its sha256 (or `XUI_DIR=` an extracted release) |
+| `make test-e2e` | the whole Agent with the real Core, 3x-ui and real AmneziaWG clients, the official Linux client among them (`test/e2e/run.py`) | Docker, Python 3 with `cryptography`, a running Core stack; Git and network access to build the official client (`test/awg/image.sh`) |
 | `make vet staticcheck golangci-lint vuln fmt-check tidy-check proto-check shellcheck` | static checks (CI runs them all) | Go, Docker for shellcheck |
 | `make proto-sync-check CORE_DIR=../routevpn-core` | the protocol copy equals the Core's | a Core checkout |
 
@@ -32,17 +32,39 @@ checks, with nothing mocked:
    creates exactly that client;
 4. handshake and data through the tunnel (a 2 MiB download), the session
    and the usage in the Core, with the right directions;
-5. a client deleted by hand is reported as drift and restored;
-6. a 3x-ui service restart is detected, the Core runs an
+5. the official AmneziaWG Linux client on a second device: the
+   configuration file the Core issues, with only the device's private key
+   added, brought up with `awg-quick` (amneziawg-go, as on a system
+   without the kernel module); its addresses and DNS servers, a handshake,
+   a 2 MiB download to an address only the node reaches, and no traffic
+   once the connection is revoked;
+6. a client deleted by hand is reported as drift and restored;
+7. a 3x-ui service restart is detected, the Core runs an
    `engine_restarted` reconciliation, the tunnel recovers, and usage is not
    counted twice; an operator's own client survives every reconciliation;
-7. an Agent restart keeps its state;
-8. two connects, and then two revocations, made together reach 3x-ui as one
+8. an Agent restart keeps its state;
+9. two connects, and then two revocations, made together reach 3x-ui as one
    change each (`BATCH_WINDOW`), and the first device's tunnel recovers
    after the change's session reset;
-9. revoking the connection (as an administrator) removes the client and the
+10. revoking the connection (as an administrator) removes the client and the
    tunnel stops passing traffic;
-10. the Agent's log holds no token or key and no error.
+11. the Agent's log holds no token or key and no error.
+
+**The official client** (`test/awg/image.sh`) is built from the upstream
+sources at pinned commits: amneziawg-go v3.1.20261116 and amneziawg-tools
+v3.1.20260812 (`awg`, `awg-quick`), the pair upstream's own amneziawg-go
+image builds. `AWG_IMAGE=` uses an image built before. Two things in its
+container differ from a desktop:
+- `resolvconf` is a stand-in that records the DNS servers `awg-quick`
+  hands it (a container has no resolver to configure); the test checks
+  them;
+- on a kernel booted without IPv6 (`ipv6.disable=1`), the test removes the
+  configuration's IPv6 address and `::/0` route first, as a customer on
+  such a system would have to, and reports it as a check. Elsewhere the
+  file is used exactly as issued.
+
+The official Amnezia apps (Android, iOS, Windows, macOS) are not tested
+here.
 
 ## CI
 

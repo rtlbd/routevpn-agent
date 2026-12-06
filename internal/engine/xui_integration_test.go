@@ -1,6 +1,6 @@
 //go:build xui
 
-// Integration tests against a real 3x-ui v3.10.0 panel. Run with
+// Integration tests against a real 3x-ui v3.12.0 panel. Run with
 // test/xui/run.sh (make test-xui), which starts the panel in a container
 // and runs this test binary in the container's network namespace.
 package engine
@@ -282,6 +282,57 @@ func TestRealPanel(t *testing.T) {
 		}
 		if _, err := p.c.GetClient(ctx, "alice@example.com"); err != nil {
 			t.Fatalf("the unmanaged client was removed: %v", err)
+		}
+	})
+
+	t.Run("fields added by hand are removed", func(t *testing.T) {
+		a := peer(t, "default", 1, "10.66.0.30/32")
+		if _, err := x.Ensure(ctx, v, a); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _, _ = x.Remove(ctx, a.ID) }()
+		// A forwarded port and a preshared key, as an operator would set them.
+		p.api("/panel/api/clients/update/"+Email(a.ID), map[string]any{"email": Email(a.ID), "forwardedPorts": "8080",
+			"preSharedKey": KeyString(key(t))})
+		managed, _, err := x.Clients(ctx)
+		if err != nil || managed[a.ID] == nil || !managed[a.ID].Extras {
+			t.Fatalf("extras not seen: %+v %v", managed[a.ID], err)
+		}
+		// An update would keep the preshared key (3x-ui keeps omitted
+		// fields), so the client is created again.
+		created, err := x.Ensure(ctx, v, a)
+		if err != nil || !created {
+			t.Fatalf("ensure: %v %v", created, err)
+		}
+		d, err := p.c.GetClient(ctx, Email(a.ID))
+		if err != nil || d.Client.ClientExtras.Any() || d.Client.PublicKey != KeyString(a.PublicKey) {
+			t.Fatalf("after: %+v %v", d, err)
+		}
+		// The same through a reconciliation.
+		p.api("/panel/api/clients/update/"+Email(a.ID), map[string]any{"email": Email(a.ID), "forwardedPorts": "9090"})
+		out, err := x.Reconcile(ctx, v, []Peer{a})
+		if err != nil || out.Created != 1 || len(out.Recreated) != 1 || out.Applied[a.ID] != 1 {
+			t.Fatalf("reconcile: %+v %v", out, err)
+		}
+		if d, err := p.c.GetClient(ctx, Email(a.ID)); err != nil || d.Client.ClientExtras.Any() {
+			t.Fatalf("after reconcile: %+v %v", d, err)
+		}
+	})
+
+	t.Run("a token for 3x-ui's multi-node mode refuses the panel", func(t *testing.T) {
+		var tok struct {
+			ID int `json:"id"`
+		}
+		if err := json.Unmarshal(p.api("/panel/api/setting/apiTokens/create", map[string]any{"name": "rv-test-master", "scope": "node-sync"}), &tok); err != nil {
+			t.Fatal(err)
+		}
+		v2, err := x.Inspect(ctx)
+		p.api(fmt.Sprintf("/panel/api/setting/apiTokens/delete/%d", tok.ID), map[string]any{"expectedScope": "node-sync"})
+		if err != nil || !strings.Contains(v2.Fatal, `"rv-test-master" has scope node-sync`) || len(v2.Engines) != 0 {
+			t.Fatalf("inspect: %+v %v", v2, err)
+		}
+		if v3, err := x.Inspect(ctx); err != nil || v3.Fatal != "" || len(v3.Engines) != 2 {
+			t.Fatalf("after deleting the token: %+v %v", v3, err)
 		}
 	})
 

@@ -16,7 +16,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/xui"
 )
 
-// fakePanel is an in-memory 3x-ui v3.10.0 with just the endpoints the
+// fakePanel is an in-memory 3x-ui v3.12.0 with just the endpoints the
 // adapter uses. Response shapes follow the real panel (see
 // xui_integration_test.go and the xui package).
 type fakePanel struct {
@@ -30,6 +30,8 @@ type fakePanel struct {
 	xrayUptime uint64
 	settings   map[string]any
 	inbounds   []map[string]any
+	tokens     []map[string]any // API tokens (metadata)
+	nodes      []map[string]any // nodes this panel manages
 
 	clients map[string]*fakeClient
 	order   []string // emails in creation order
@@ -66,14 +68,20 @@ type fakeClient struct {
 	LimitIP                          int
 	InboundIDs                       []int
 	Up, Down                         uint64
+	// Extras the Agent never sets. An update keeps Devices and PSK (v3.12.0
+	// keeps omitted fields) and sets Forwarded from the request.
+	Devices        string // raw JSON of wireguardDevices; "" is null
+	Forwarded, PSK string
 }
 
 func newFakePanel(t *testing.T) (*fakePanel, *xui.Client) {
 	t.Helper()
 	f := &fakePanel{
-		t: t, version: "3.10.0", xrayState: "running", xrayUptime: 1234,
+		t: t, version: "3.12.0", xrayState: "running", xrayUptime: 1234,
 		settings: map[string]any{"webListen": "127.0.0.1", "webPort": 2053, "subEnable": false, "subListen": "",
 			"subJsonEnable": false, "subClashEnable": false, "ldapEnable": false, "ldapAutoDelete": false},
+		tokens:  []map[string]any{{"id": 1, "name": "routevpn-agent", "enabled": true, "scope": "admin", "expiresAt": 0}},
+		nodes:   []map[string]any{},
 		clients: map[string]*fakeClient{}, status: map[string]int{}, failOn: map[string]string{}, keepOnBulkDel: map[string]bool{},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
@@ -123,6 +131,10 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		doc, _ := json.Marshal(map[string]any{"xraySetting": json.RawMessage(tpl), "inboundTags": []string{}})
 		f.reply(w, true, "", string(doc))
+	case get && path == "/panel/api/setting/apiTokens":
+		f.reply(w, true, "", f.tokens)
+	case get && path == "/panel/api/nodes/list":
+		f.reply(w, true, "", f.nodes)
 	case get && path == "/panel/api/inbounds/list":
 		f.reply(w, true, "", f.inbounds)
 	case get && path == "/panel/api/clients/list":
@@ -142,7 +154,8 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 			tunnel[strconv.Itoa(id)] = strings.Join(c.Tunnel, ",")
 		}
 		f.reply(w, true, "", map[string]any{"client": map[string]any{"email": c.Email, "subId": c.SubID, "publicKey": c.PublicKey,
-			"allowedIPs": strings.Join(c.AllowedIPs, ","), "enable": c.Enable, "totalGB": c.TotalGB, "expiryTime": c.ExpiryTime},
+			"allowedIPs": strings.Join(c.AllowedIPs, ","), "enable": c.Enable, "totalGB": c.TotalGB, "expiryTime": c.ExpiryTime,
+			"wireguardDevices": c.devices(), "forwardedPorts": c.Forwarded, "preSharedKey": c.PSK},
 			"inboundIds": c.InboundIDs, "tunnelAllowedIPs": tunnel})
 	case post && path == "/panel/api/clients/add":
 		var body struct {
@@ -173,6 +186,7 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 		if !f.ignoreUpdates {
 			c.SubID, c.PublicKey, c.AllowedIPs, c.Tunnel = sp.SubID, sp.PublicKey, sp.AllowedIPs, sp.AllowedIPs
 			c.Enable, c.TotalGB, c.ExpiryTime, c.LimitIP, c.Comment = sp.Enable, sp.TotalGB, sp.ExpiryTime, sp.LimitIP, sp.Comment
+			c.Forwarded = sp.ForwardedPorts
 		}
 		f.reply(w, true, "Client updated", nil)
 	case post && strings.HasPrefix(path, "/panel/api/clients/del/"):
@@ -250,7 +264,15 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 func (f *fakePanel) listRecord(c *fakeClient) map[string]any {
 	return map[string]any{"email": c.Email, "subId": c.SubID, "publicKey": c.PublicKey, "allowedIPs": strings.Join(c.AllowedIPs, ","),
 		"enable": c.Enable, "totalGB": c.TotalGB, "expiryTime": c.ExpiryTime, "limitIp": c.LimitIP, "inboundIds": c.InboundIDs,
+		"wireguardDevices": c.devices(), "forwardedPorts": c.Forwarded, "preSharedKey": c.PSK,
 		"traffic": map[string]any{"up": c.Up, "down": c.Down, "total": 0}}
+}
+
+func (c *fakeClient) devices() json.RawMessage {
+	if c.Devices == "" {
+		return json.RawMessage("null")
+	}
+	return json.RawMessage(c.Devices)
 }
 
 func (f *fakePanel) add(sp xui.ClientSpec, inboundIDs []int) string {
@@ -262,7 +284,7 @@ func (f *fakePanel) add(sp xui.ClientSpec, inboundIDs []int) string {
 	}
 	c := &fakeClient{Email: sp.Email, SubID: sp.SubID, PublicKey: sp.PublicKey, Comment: sp.Comment,
 		AllowedIPs: append([]string(nil), sp.AllowedIPs...), Tunnel: append([]string(nil), sp.AllowedIPs...),
-		Enable: sp.Enable, TotalGB: sp.TotalGB, ExpiryTime: sp.ExpiryTime, LimitIP: sp.LimitIP,
+		Enable: sp.Enable, TotalGB: sp.TotalGB, ExpiryTime: sp.ExpiryTime, LimitIP: sp.LimitIP, Forwarded: sp.ForwardedPorts,
 		InboundIDs: append([]int(nil), inboundIDs...)}
 	if f.onAdd != nil {
 		f.onAdd(c)
@@ -367,7 +389,7 @@ func awgInbound(id, port int, v4 string, v6 string) map[string]any {
 		"h1": "1000", "h2": "2000", "h3": "3000", "h4": "4000", "i1": "", "i2": "", "i3": "", "i4": "", "i5": "",
 		"headerProtectionKey": "", "contentPaddingAddition": "", "rekeyAfterTime": "", "rekeyTimeout": "",
 		"rejectAfterTime": "", "keepaliveTimeout": "", "maxHandshakeAttempts": "",
-		"randomTrailers": false, "disableCookies": false,
+		"randomTrailers": false, "disableCookies": false, "kernelMode": false,
 	}
 	return map[string]any{"id": id, "up": 0, "down": 0, "total": 0, "remark": fmt.Sprintf("awg-%d", port), "enable": true,
 		"expiryTime": 0, "listen": "", "port": port, "protocol": "amneziawg", "tag": fmt.Sprintf("inbound-%d", port),
@@ -383,7 +405,7 @@ func vlessInbound(id, port int) map[string]any {
 		"tag": fmt.Sprintf("inbound-%d", port), "settings": map[string]any{"clients": []any{}, "decryption": "none"}}
 }
 
-// defaultXrayTemplate is 3x-ui v3.10.0's default routing and outbounds.
+// defaultXrayTemplate is 3x-ui v3.12.0's default routing and outbounds (the same as v3.10.0's).
 const defaultXrayTemplate = `{"routing":{"domainStrategy":"AsIs","rules":[
  {"inboundTag":["api"],"outboundTag":"api","type":"field"},
  {"ip":["geoip:private"],"outboundTag":"blocked","type":"field"},

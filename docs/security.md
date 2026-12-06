@@ -11,10 +11,15 @@
   command line (where `ps` would show it), used once, and not stored.
 - The 3x-ui API token is created by the installer straight into a 0600 file
   owned by the Agent's user and is never printed or logged. It must be
-  admin scope: 3x-ui v3.10.0's narrower scopes (`monitor`, `node-sync`) do
-  not allow the calls the Agent needs (settings, client list and read-back,
-  bulk calls, AmneziaWG logs). The panel must be on loopback only, which the
-  Agent enforces.
+  admin scope: 3x-ui's narrower scopes (`monitor`, `node-sync`,
+  `node-admin`) do not allow the calls the Agent needs (settings, client
+  list and read-back, bulk calls, AmneziaWG logs). The panel must be on
+  loopback only, which the Agent enforces.
+- The Agent is the panel's only manager. It refuses a panel that manages
+  other 3x-ui nodes or holds an enabled `node-sync` or `node-admin` token,
+  which would let another 3x-ui manage it (3x-ui's multi-node mode). It
+  leaves out an inbound in kernel mode, whose traffic bypasses Xray's
+  routing rules ([3x-ui.md](3x-ui.md)).
 - The token goes only to 3x-ui itself: before anything is written to a new
   connection, the Agent finds the server side of that connection in
   `/proc/net/tcp{,6}` and requires it to belong to root (3x-ui's user). A

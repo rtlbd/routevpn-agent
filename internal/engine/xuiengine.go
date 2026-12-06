@@ -14,7 +14,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/xui"
 )
 
-// XUI manages AmneziaWG through a local 3x-ui v3.10.0 panel.
+// XUI manages AmneziaWG through a local 3x-ui v3.12.0 panel.
 type XUI struct {
 	c *xui.Client
 	// engines maps engine IDs to inbound ports; nil means "the only
@@ -101,6 +101,29 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 	if v.Fatal != "" {
 		return v, nil
 	}
+	// 3x-ui's multi-node mode: a panel that manages other panels, or that
+	// another panel can manage, has a second manager besides the Agent. A
+	// managing panel pushes its own clients to its nodes and would undo or
+	// delete RouteVPN's (docs/3x-ui.md).
+	nodes, err := x.c.Nodes(ctx)
+	if err != nil {
+		return nil, classify(err)
+	}
+	if len(nodes) > 0 {
+		v.Fatal = fmt.Sprintf("this 3x-ui manages %d other 3x-ui node(s) (Nodes page); RouteVPN needs a 3x-ui of its own on every node: remove them", len(nodes))
+		return v, nil
+	}
+	tokens, err := x.c.APITokens(ctx)
+	if err != nil {
+		return nil, classify(err)
+	}
+	for _, t := range tokens {
+		if t.Enabled && (t.Scope == "node-sync" || t.Scope == "node-admin") {
+			v.Fatal = fmt.Sprintf("3x-ui API token %q has scope %s, which lets another 3x-ui manage this one as a node; "+
+				"RouteVPN must be its only manager: delete the token (Settings → Security → API Token)", t.Name, t.Scope)
+			return v, nil
+		}
+	}
 	if !v.XrayRunning {
 		v.Problems = append(v.Problems, "Xray is not running in 3x-ui ("+strings.TrimSpace(st.Xray.State+" "+st.Xray.ErrorMsg)+")")
 	}
@@ -111,7 +134,7 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 	}
 	var awg []xui.Inbound
 	for _, in := range inbounds {
-		if in.Protocol == Kind {
+		if in.Protocol == Kind && in.NodeID == nil {
 			awg = append(awg, in)
 		}
 	}
@@ -225,6 +248,12 @@ func buildInfo(id string, in xui.Inbound) (*Info, string) {
 	if s.ExternalInterface != "" || s.IPv6ExternalInterface != "" {
 		return nil, "externalInterface / ipv6ExternalInterface must be blank (ADR-0025)"
 	}
+	if s.KernelMode {
+		// On the kernel module the tunnel traffic is routed by the host, not
+		// by Xray, whose routing keeps VPN clients away from the panel and the
+		// host's private addresses (docs/3x-ui.md).
+		return nil, "it runs in kernel mode, where its traffic bypasses Xray's routing rules; turn kernel mode off"
+	}
 	if s.HeaderProtectionKey != "" || s.ContentPaddingAddition != "" || s.RekeyAfterTime != "" || s.RekeyTimeout != "" ||
 		s.RejectAfterTime != "" || s.KeepaliveTimeout != "" || s.MaxHandshakeAttempts != "" || s.RandomTrailers || s.DisableCookies {
 		return nil, "it uses AmneziaWG 3.1 options (header protection, content padding, timing ranges, random trailers or disable cookies); " +
@@ -269,7 +298,11 @@ type Current struct {
 	IPsOK      bool
 	Enable     bool
 	Unlimited  bool // no traffic quota and no expiry
-	Rx, Tx     uint64
+	// Extras is true when the client has fields the Agent never sets
+	// (extra WireGuard devices, forwarded ports, a preshared key): someone
+	// changed it by hand. Such a client is created again.
+	Extras bool
+	Rx, Tx uint64
 }
 
 // Clients reads the panel's clients: the managed ones by peer ID, and the
@@ -306,7 +339,7 @@ func (x *XUI) clients(ctx context.Context) (managed map[string]*Current, keyOwne
 		}
 		ips, ok := ParseIPList(c.AllowedIPs)
 		cur := &Current{Email: c.Email, InboundIDs: c.InboundIDs, PublicKey: c.PublicKey, IPs: ips, IPsOK: ok,
-			Enable: c.Enable, Unlimited: c.TotalGB == 0 && c.ExpiryTime == 0}
+			Enable: c.Enable, Unlimited: c.TotalGB == 0 && c.ExpiryTime == 0, Extras: c.ClientExtras.Any()}
 		if c.Traffic != nil {
 			cur.Rx, cur.Tx = c.Traffic.Up, c.Traffic.Down
 		}
@@ -326,7 +359,14 @@ func spec(p Peer) xui.ClientSpec {
 // engine.
 func matches(c *Current, p Peer, e *Info) bool {
 	return len(c.InboundIDs) == 1 && c.InboundIDs[0] == e.InboundID && c.PublicKey == KeyString(p.PublicKey) &&
-		c.IPsOK && SameIPs(c.IPs, p.AllowedIPs) && c.Enable && c.Unlimited
+		c.IPsOK && SameIPs(c.IPs, p.AllowedIPs) && c.Enable && c.Unlimited && !c.Extras
+}
+
+// recreate reports whether the client must be deleted and created again
+// rather than updated: it is on another inbound (a move), or it has extras
+// an update cannot be trusted to remove.
+func recreate(c *Current, e *Info) bool {
+	return len(c.InboundIDs) != 1 || c.InboundIDs[0] != e.InboundID || c.Extras
 }
 
 func (x *XUI) checkKey(p Peer, keyOwners map[string][]string, freed map[string]bool) error {
@@ -360,7 +400,8 @@ func (x *XUI) verify(ctx context.Context, p Peer, e *Info) error {
 		return precondition("3x-ui holds %q for the peer instead of %q (subnet mismatch?)",
 			d.TunnelAllowedIPs[strconv.Itoa(e.InboundID)], strings.Join(IPStrings(p.AllowedIPs), ","))
 	}
-	if d.Client.PublicKey != KeyString(p.PublicKey) || !d.Client.Enable || d.Client.TotalGB != 0 || d.Client.ExpiryTime != 0 {
+	if d.Client.PublicKey != KeyString(p.PublicKey) || !d.Client.Enable || d.Client.TotalGB != 0 || d.Client.ExpiryTime != 0 ||
+		d.Client.ClientExtras.Any() {
 		return precondition("3x-ui did not store the client as sent")
 	}
 	return nil
@@ -391,8 +432,9 @@ func (x *XUI) Ensure(ctx context.Context, v *View, p Peer) (created bool, err er
 			return false, classify(err)
 		}
 		created = true
-	case len(cur.InboundIDs) != 1 || cur.InboundIDs[0] != e.InboundID:
-		// Moving between inbounds: delete and create again.
+	case recreate(cur, e):
+		// Moving between inbounds, or extras added by hand: delete and
+		// create again.
 		if err := x.c.DeleteClient(ctx, sp.Email); err != nil && !errors.Is(err, xui.ErrNotFound) {
 			return false, classify(err)
 		}
@@ -535,7 +577,7 @@ func (x *XUI) change(ctx context.Context, v *View, desired []Peer, remove []stri
 		switch {
 		case cur == nil:
 			creates = append(creates, p)
-		case len(cur.InboundIDs) != 1 || cur.InboundIDs[0] != e.InboundID:
+		case recreate(cur, e):
 			moves = append(moves, p.ID)
 			creates = append(creates, p)
 		case !matches(cur, p, e):
