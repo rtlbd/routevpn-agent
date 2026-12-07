@@ -27,7 +27,7 @@ test: ## Unit tests with the race detector
 	$(GO) test -race -count=1 ./...
 
 .PHONY: test-xui
-test-xui: ## Integration tests against a real 3x-ui v3.10.0 (needs Docker; docs/testing.md)
+test-xui: ## Integration tests against a real 3x-ui v3.12.0 (needs Docker; docs/testing.md)
 	./test/xui/run.sh
 
 .PHONY: test-e2e
@@ -79,4 +79,4 @@ proto-sync-check: ## Fail if api/proto differs from the Core's copy (CORE_DIR=..
 
 .PHONY: shellcheck
 shellcheck: ## shellcheck the installer and scripts
-	docker run --rm -v "$$PWD:/m:ro" -w /m mirror.gcr.io/koalaman/shellcheck:v0.11.0 deploy/*.sh scripts/*.sh test/xui/*.sh test/e2e/*.sh
+	docker run --rm -v "$$PWD:/m:ro" -w /m mirror.gcr.io/koalaman/shellcheck:v0.11.0 deploy/*.sh scripts/*.sh test/xui/*.sh test/e2e/*.sh test/awg/*.sh

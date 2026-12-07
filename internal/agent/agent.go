@@ -76,6 +76,9 @@ type Agent struct {
 	haveView     bool
 	stopped      bool // the Core refused the certificate
 	lastFatal    string
+	// devices is the AmneziaWG device state by inbound (devices.go).
+	devices       map[int]*deviceState
+	devicesPrimed bool
 }
 
 // New returns an Agent.
@@ -264,6 +267,10 @@ func printable(s string) string {
 func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 	v, err := a.currentView()
 	req := &agentv1.HeartbeatRequest{AgentVersion: a.o.Version, Capabilities: a.capabilities(v)}
+	var down []string
+	if err == nil && v != nil {
+		down = a.devicesDown(v)
+	}
 	switch {
 	case err != nil:
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, "3x-ui unreachable: "+err.Error()
@@ -273,6 +280,12 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, v.Fatal
 	case len(v.Engines) == 0:
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, "no usable engine: "+firstLine(v.Problems)
+	case len(down) == len(v.Engines):
+		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, firstLine(down)
+	case len(down) > 0:
+		// The Core would place new peers on a reported engine whose device
+		// cannot take them: the whole node leaves scheduling until it is up.
+		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DEGRADED, firstLine(down)
 	case !v.XrayRunning:
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DEGRADED, firstLine(v.Problems)
 	default:
@@ -523,9 +536,9 @@ const restartSlack = 5
 // observeRestart records v and tells whether the panel's data plane
 // restarted since the last view: Xray started later than before or came
 // back up. 3x-ui restarts Xray with its service and also to apply client
-// and inbound changes (within its 30 s check; verified with v3.10.0), the
-// Agent's own included, so a restart is also reported after changes; the
-// Core's reconciliation is idempotent. Comparing start times,
+// and inbound changes (within its 30 s check; verified with v3.10.0 and
+// v3.12.0), the Agent's own included, so a restart is also reported after
+// changes; the Core's reconciliation is idempotent. Comparing start times,
 // not uptimes, also catches a restart while the panel was unreachable for
 // longer than Xray's old uptime. (3x-ui's embedded AmneziaWG interfaces
 // are no signal: one runs only while its inbound has an enabled client.)

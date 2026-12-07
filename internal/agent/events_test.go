@@ -79,22 +79,26 @@ func TestDrift(t *testing.T) {
 		uid(7):  "default", // on two inbounds
 		uid(8):  "gone",    // its engine is left out: not compared
 		uid(10): "alt",     // fine
+		uid(11): "default", // a device or forwarded port added by hand
 	})
 	disabled, limited := client(1), client(1)
 	disabled.Enable = false
 	limited.Unlimited = false
+	extras := client(1)
+	extras.Extras = true
 	eng.clients = func() (map[string]*engine.Current, error) {
 		return map[string]*engine.Current{
 			uid(1): client(1), uid(3): client(2), uid(4): client(1), uid(5): disabled, uid(6): limited, uid(7): client(1, 2),
 			uid(9):  client(1), // managed, never applied
 			uid(10): client(2),
+			uid(11): extras,
 		}, nil
 	}
 	got, err := a.Drift(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{uid(2), uid(3), uid(4), uid(5), uid(6), uid(7), uid(9)}
+	want := []string{uid(2), uid(3), uid(4), uid(5), uid(6), uid(7), uid(9), uid(11)}
 	if !slices.Equal(got, want) {
 		t.Errorf("Drift = %v\nwant    %v", got, want)
 	}
@@ -102,7 +106,7 @@ func TestDrift(t *testing.T) {
 	// Nothing differs: nothing reported.
 	eng.clients = func() (map[string]*engine.Current, error) {
 		return map[string]*engine.Current{uid(1): client(1), uid(2): client(1), uid(3): client(1), uid(4): client(2),
-			uid(5): client(1), uid(6): client(1), uid(7): client(1), uid(10): client(2)}, nil
+			uid(5): client(1), uid(6): client(1), uid(7): client(1), uid(10): client(2), uid(11): client(1)}, nil
 	}
 	if got, err := a.Drift(context.Background()); err != nil || len(got) != 0 {
 		t.Errorf("Drift = %v, %v; want none", got, err)

@@ -1,28 +1,37 @@
 # 3x-ui: what the Agent relies on
 
-The Agent manages **3x-ui v3.10.0 only** (`xui.SupportedVersion`). Every
-behaviour below was observed on the official v3.10.0 release (sha256
-`b647a3e7…ca40d`, the same file `test/xui/run.sh` downloads) and most of it
-is exercised by `make test-xui` and `make test-e2e`. Another version is
-refused until it has been verified the same way.
+The Agent manages **3x-ui v3.12.0 only** (`xui.SupportedVersion`). Every
+behaviour below was observed on the official v3.12.0 release
+(`x-ui-linux-amd64.tar.gz`, sha256 `1ec662ba…416bafd2`, the same file
+`test/xui/run.sh` downloads) and most of it is exercised by `make test-xui`
+and `make test-e2e`. Most of it was first observed on v3.10.0, which the
+Agent managed before; where v3.12.0 differs, this page says so. Another
+version is refused until it has been verified the same way.
 
 ## What the Agent refuses (nothing is applied, status DOWN)
 
 | Finding | Why | Fix |
 |---|---|---|
-| version ≠ 3.10.0 | unverified API behaviour | install 3x-ui v3.10.0 |
+| version ≠ 3.12.0 | unverified API behaviour | install 3x-ui v3.12.0 |
 | panel listens on a non-loopback address (`webListen` empty = all interfaces) | the API holds admin power | `x-ui setting -listenIP 127.0.0.1` (or `install.sh --secure-panel`) |
 | subscription server enabled on a non-loopback address | it publishes client configurations, which RouteVPN delivers itself | Panel Settings → Subscription off (or `--secure-panel`); it is **on, on all interfaces, by default** |
 | LDAP sync with auto-delete | it may delete RouteVPN's clients | turn auto-delete off |
+| the panel manages other 3x-ui nodes (3x-ui's multi-node mode, Nodes page) | a second manager: a managing panel pushes its own clients to its nodes | one standalone 3x-ui per node; remove the nodes |
+| an enabled API token with scope `node-sync` or `node-admin` | it lets another 3x-ui manage this one as a node, and undo or delete RouteVPN's clients | delete the token (Settings → Security → API Token) |
 | Xray routing that could deliver tunnel traffic to 127.0.0.1 or ::1 | VPN clients would reach the panel and Xray's API | keep the default rule sending `geoip:private` to the blackhole outbound (or the direct outbound's `finalRules` block) before any rule that could match |
 | the panel's socket is not owned by root | another program holds the port; the token is not sent | find it (`ss -ltnp`) and restart 3x-ui |
 | `XUI_URL` not on loopback | — | the Agent's configuration check |
 
 ## Engines
 
-An engine is one AmneziaWG inbound. It is left out (the others keep
-working; the reason is in the heartbeat message and in `check`) when it is
-disabled, its server key is invalid, its IPv4 subnet is not /8–/30 or has
+An engine is one AmneziaWG inbound of this panel (an inbound with a
+`nodeId` runs on another server and is never one). It is left out (the
+others keep working; the reason is in the heartbeat message and in
+`check`) when it is disabled, it runs in **kernel mode** (v3.11.0 and
+later: the AmneziaWG kernel module instead of the panel's embedded device;
+its traffic is then routed by the host and bypasses Xray's routing rules,
+which keep VPN clients away from the panel and private addresses), its
+server key is invalid, its IPv4 subnet is not /8–/30 or has
 host bits set, its IPv6 subnet is not /64–/120, it uses an external
 interface, it uses an AmneziaWG 3.1 option (header protection, content
 padding, timing ranges, random trailers, disable cookies — official
@@ -37,10 +46,17 @@ Core's rules, or its subnets overlap another engine's.
   field stays empty), the addresses the Core allocated, `enable=true`, no
   quota, no expiry and no IP limit; quotas and expiry are the Core's job.
 - Every change is read back (`clients/get`): 3x-ui **silently** replaces an
-  address outside the inbound's subnets, and `clients/update` is a full
-  replacement (an omitted `enable` disables the client). A change that does
-  not read back exactly is undone (a just-created client is deleted) and
-  reported as failed.
+  address outside the inbound's subnets. A change that does not read back
+  exactly is undone (a just-created client is deleted) and reported as
+  failed.
+- `clients/update` keeps every field it is not sent and clears one sent
+  empty or zero (v3.12.0; v3.10.0 replaced the whole client). The Agent
+  sends every field it relies on, with its value.
+- Fields the Agent never sets are checked too: a preshared key, forwarded
+  ports (`forwardedPorts`) and extra WireGuard devices (`wireguardDevices`;
+  v3.12.0 refuses to add devices to an AmneziaWG client). One of them on a
+  managed client was added by hand. An update would keep a preshared key,
+  so such a client is deleted and created again, and drift is reported.
 - `clients/bulkCreate` skips the subnet check, so the Agent checks placement
   itself before every bulk call. Bulk calls are used in chunks of 500
   (2 000 peers reconcile in about 2 s on the test machine).
@@ -53,12 +69,16 @@ Core's rules, or its subnets overlap another engine's.
   tunnel, an HTTP request every 0.3 s, and the tunnel stable for 50 s before
   each change:
 
-  | Change | Tunnel without traffic |
-  |---|---|
-  | `clients/add` (one) | 15 s |
-  | `clients/bulkCreate` (ten) | 16 s |
-  | `clients/del` (one) | 15 s |
-  | `clients/bulkDel` (ten) | 15 s |
+  | Change | v3.10.0 | v3.12.0 |
+  |---|---|---|
+  | `clients/add` (one) | 15 s | 15 s |
+  | `clients/bulkCreate` (ten) | 16 s | 16 s |
+  | `clients/del` (one) | 15 s | 15 s |
+  | `clients/bulkDel` (ten) | 15 s | 15 s |
+
+  v3.12.0's release notes say a WireGuard client change no longer cuts the
+  others. That is plain WireGuard only: on AmneziaWG v3.12.0 behaves as
+  v3.10.0 did.
 
   A bulk call costs one reset however many clients it carries. The Agent
   therefore applies the peer commands that arrive within `BATCH_WINDOW`
@@ -98,9 +118,38 @@ Core's rules, or its subnets overlap another engine's.
   (`tx_bytes`). Verified end to end with a 2 MiB download. Counters live in
   the panel database and survive restarts; if one ever goes down, the Agent
   starts a new usage epoch so the Core never double counts.
-- Handshakes come from `server/amneziawglogs`.
+- Handshakes come from `server/amneziawglogs`, which also returns the
+  panel's newest log lines about AmneziaWG (`events`).
+- **Device failures.** 3x-ui's AmneziaWG job reconciles every inbound's
+  device every 10 s. When it cannot bring a device up or apply the
+  inbound's clients to it, it logs `amneziawgnet: reconcile failed for
+  inbound N: …` on every run and keeps the device as it was, so new
+  clients do not reach it. A successful run logs nothing; a start logs
+  `started embedded interface awgN for inbound N`. The Agent reads these
+  lines at every handshake interval: an engine whose inbound logged a
+  **new** failure line within the last `HANDSHAKE_INTERVAL` + 30 s counts
+  as failing (lines from before the Agent started are ignored). Every
+  engine failing makes the node **DOWN**, some of them **DEGRADED**: in
+  both cases the Core stops placing new devices on the node, and it
+  reconciles the node once it is healthy again. Checked against a real
+  panel (`TestRealPanelDeviceDown`) with a client whose key 3x-ui stores
+  but cannot apply (`invalid public key`).
+- **Known gap: a taken port.** On v3.12.0, when an inbound's UDP port is
+  already in use at the moment its first client is added, the device
+  sometimes starts without logging any failure and without listening on
+  that port (three of our four test runs); clients then cannot
+  connect and nothing in the API shows it. The Agent cannot detect this.
+  Keep the AmneziaWG ports free of other services, and check with
+  `ss -ulpn` on the node after adding an engine.
 - `x-ui setting -getApiToken -tokenName routevpn-agent -tokenScope admin`
   rotates the named token (older ones with that name stop working), so
   running the installer twice never piles up admin tokens.
+- `setting/all` returns secrets (bot tokens, LDAP and SMTP passwords, the
+  2FA secret) redacted: empty, with a `has…` flag. `setting/update` keeps a
+  secret it is sent empty, so `secure-panel`, which sends the settings back
+  with only the listen and subscription settings changed, keeps them
+  (checked by `make test-xui`).
+- A fresh v3.12.0 panel, like v3.10.0, has the default admin login (the
+  installer refuses it) and its subscription server on, on all interfaces.
 - The default Xray template blocks private destinations; tunnel traffic to
   the public internet is unaffected.

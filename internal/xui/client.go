@@ -1,7 +1,7 @@
-// Package xui is a client for the parts of the 3x-ui v3.10.0 panel API the
+// Package xui is a client for the parts of the 3x-ui v3.12.0 panel API the
 // Agent uses. The panel is on loopback; every request carries an admin
 // Bearer token. Behaviour of the panel this code relies on was observed
-// against the real v3.10.0 (docs/3x-ui.md).
+// against the real v3.12.0 (docs/3x-ui.md).
 package xui
 
 import (
@@ -22,7 +22,7 @@ import (
 )
 
 // SupportedVersion is the only panel version the Agent manages.
-const SupportedVersion = "3.10.0"
+const SupportedVersion = "3.12.0"
 
 // Errors the adapter tells apart.
 var (
@@ -270,6 +270,9 @@ type Inbound struct {
 	Protocol string          `json:"protocol"`
 	Tag      string          `json:"tag"`
 	Settings json.RawMessage `json:"settings"`
+	// NodeID is set for an inbound that runs on another 3x-ui this panel
+	// manages as a node (3x-ui's multi-node mode); nil for this panel's own.
+	NodeID *int `json:"nodeId"`
 }
 
 // AWGSettings is an AmneziaWG inbound's settings (server block only).
@@ -285,7 +288,11 @@ type AWGServer struct {
 	SubnetCIDR int    `json:"subnetCidr"`
 	MTU        int    `json:"mtu"`
 
-	ExternalInterface     string `json:"externalInterface"`
+	ExternalInterface string `json:"externalInterface"`
+	// KernelMode runs the inbound on the AmneziaWG kernel module instead of
+	// the panel's embedded userspace device; its traffic then no longer
+	// passes through Xray.
+	KernelMode            bool   `json:"kernelMode"`
 	IPv6Enabled           bool   `json:"ipv6Enabled"`
 	IPv6Subnet            string `json:"ipv6Subnet"`
 	IPv6ExternalInterface string `json:"ipv6ExternalInterface"`
@@ -338,6 +345,31 @@ func (in *Inbound) AWG() (*AWGServer, error) {
 	return st.Server, nil
 }
 
+// APIToken is an API token's metadata (the panel never returns the value).
+type APIToken struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+	Scope   string `json:"scope"`
+}
+
+// APITokens lists the panel's API tokens.
+func (c *Client) APITokens(ctx context.Context) ([]APIToken, error) {
+	var out []APIToken
+	return out, c.do(ctx, http.MethodGet, "/panel/api/setting/apiTokens", nil, nil, &out)
+}
+
+// Node is another 3x-ui this panel manages (3x-ui's multi-node mode).
+type Node struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+}
+
+// Nodes lists the nodes this panel manages.
+func (c *Client) Nodes(ctx context.Context) ([]Node, error) {
+	var out []Node
+	return out, c.do(ctx, http.MethodGet, "/panel/api/nodes/list", nil, nil, &out)
+}
+
 // Inbounds lists every inbound.
 func (c *Client) Inbounds(ctx context.Context) ([]Inbound, error) {
 	var out []Inbound
@@ -362,6 +394,28 @@ type ClientRecord struct {
 	ExpiryTime int64    `json:"expiryTime"`
 	InboundIDs []int    `json:"inboundIds"`
 	Traffic    *Traffic `json:"traffic"`
+	ClientExtras
+}
+
+// ClientExtras are client fields the Agent never sets. Any of them on a
+// managed client was added by hand: extra WireGuard devices (more keys with
+// access), forwarded ports, or a preshared key the device does not have.
+type ClientExtras struct {
+	WireguardDevices json.RawMessage `json:"wireguardDevices"`
+	ForwardedPorts   string          `json:"forwardedPorts"`
+	PreSharedKey     string          `json:"preSharedKey"`
+}
+
+// Any reports whether any extra is set. A device list that is not an
+// empty JSON array or null counts as set.
+func (e ClientExtras) Any() bool {
+	if len(e.WireguardDevices) > 0 {
+		var devices []json.RawMessage
+		if json.Unmarshal(e.WireguardDevices, &devices) != nil || len(devices) > 0 {
+			return true
+		}
+	}
+	return e.ForwardedPorts != "" || e.PreSharedKey != ""
 }
 
 // Clients lists every client of the panel.
@@ -380,6 +434,7 @@ type ClientDetail struct {
 		Enable     bool   `json:"enable"`
 		TotalGB    int64  `json:"totalGB"`
 		ExpiryTime int64  `json:"expiryTime"`
+		ClientExtras
 	} `json:"client"`
 	InboundIDs []int `json:"inboundIds"`
 	// TunnelAllowedIPs is what the engine actually holds, per inbound ID
@@ -393,11 +448,11 @@ func (c *Client) GetClient(ctx context.Context, email string) (*ClientDetail, er
 	return &d, c.do(ctx, http.MethodGet, "/panel/api/clients/get/"+url.PathEscape(email), nil, nil, &d)
 }
 
-// ClientSpec is a full client definition. Updates replace the whole
-// client, so every field the Agent relies on is always sent: enable (an
-// omitted enable disables the client), the limits at 0 (3x-ui removes a
-// client that reaches them), and the public key (without one, 3x-ui
-// generates a private key).
+// ClientSpec is a full client definition. Every field the Agent relies on
+// is always sent, with its value even when it is zero: enable, the limits
+// at 0 (3x-ui removes or disables a client that reaches them), and the
+// public key (without one, 3x-ui generates a private key). An update keeps
+// any field that is omitted and clears one sent empty or zero (v3.12.0).
 type ClientSpec struct {
 	Email      string   `json:"email"`
 	SubID      string   `json:"subId"`
@@ -408,6 +463,9 @@ type ClientSpec struct {
 	ExpiryTime int64    `json:"expiryTime"`
 	LimitIP    int      `json:"limitIp"`
 	Comment    string   `json:"comment"`
+	// ForwardedPorts is always sent empty: since v3.12.0 an update keeps an
+	// omitted field, and "" withdraws any forwards.
+	ForwardedPorts string `json:"forwardedPorts"`
 }
 
 type addBody struct {
@@ -485,13 +543,16 @@ type AWGPeer struct {
 type AWGLogs struct {
 	Running bool      `json:"running"`
 	Peers   []AWGPeer `json:"peers"`
+	// Events are the panel's own log lines about AmneziaWG, newest first
+	// ("2026/12/06 15:25:10 WARNING - amneziawgnet: ...").
+	Events []string `json:"events"`
 }
 
 // MaxLogPeers is the most peers one amneziawglogs call returns.
 const MaxLogPeers = 10000
 
-// AmneziaWGLogs returns live peers (at most count, 1..MaxLogPeers),
-// optionally only those of one inbound tag.
+// AmneziaWGLogs returns live peers and AmneziaWG log lines (at most count
+// of each, 1..MaxLogPeers), optionally only those of one inbound tag.
 func (c *Client) AmneziaWGLogs(ctx context.Context, count int, tag string) (*AWGLogs, error) {
 	if count < 1 || count > MaxLogPeers {
 		count = MaxLogPeers

@@ -7,7 +7,7 @@
   routevpn-agent (systemd, user routevpn-agent)
         │  HTTP + API token, 127.0.0.1 only
         ▼
-  3x-ui v3.10.0 ── AmneziaWG inbounds ── customer devices
+  3x-ui v3.12.0 ── AmneziaWG inbounds ── customer devices
 ```
 
 One static Go binary, no Docker, no inbound ports. The Agent only dials
@@ -35,7 +35,7 @@ out: to the Core's node gateway and to the panel on loopback.
 | heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics, capability `peers.v1` |
 | stream | always open, reconnects with backoff | receives commands, sends results and events |
 | monitor | 30 s | re-reads the panel; when Xray restarted, checks for drift, then reports `EngineRestarted` |
-| handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced |
+| handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced; reads 3x-ui's AmneziaWG device failures for health |
 | usage | `USAGE_INTERVAL` | `PeerUsage` with per-peer epochs and sequence numbers |
 | drift | `DRIFT_INTERVAL` | `PeerDrift` when 3x-ui differs from what was applied |
 | renew | at the Core's `renew_after` | new key and certificate, swapped in without a restart |
@@ -53,8 +53,11 @@ heartbeat's `server_time`). After a certificate renewal the Agent reconnects,
 so the new certificate is the one presented.
 
 Health: **DOWN** when the panel is unreachable or refused (see
-[3x-ui.md](3x-ui.md)) or no engine is usable; **DEGRADED** when Xray is not
-running; otherwise **OK**. Engines that are left out while another works
+[3x-ui.md](3x-ui.md)), no engine is usable, or 3x-ui keeps failing to
+bring up or update every engine's AmneziaWG device; **DEGRADED** when it
+fails for some engines' devices, or when Xray is not running; otherwise
+**OK**. The device check uses the panel's log lines, read by the
+handshake loop ([3x-ui.md](3x-ui.md#runtime-facts)). Engines that are left out while another works
 appear only in the message, so one bad extra inbound does not take the node
 out of service.
 

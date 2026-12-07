@@ -24,11 +24,12 @@ func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 		if !usable(v, err) {
 			continue
 		}
-		hs, err := a.o.Engine.Handshakes(ctx, v)
+		hs, devices, err := a.o.Engine.Handshakes(ctx, v)
 		if err != nil {
 			a.log.Debug("reading handshakes failed", slog.String("error", err.Error()))
 			continue
 		}
+		a.observeDevices(devices)
 		a.mu.Lock()
 		epoch := a.counterEpoch
 		a.mu.Unlock()
@@ -177,7 +178,7 @@ func (a *Agent) Drift(ctx context.Context) ([]string, error) {
 		if _, known := v.Engines[ap.Engine]; !known {
 			continue // its engine is left out: nothing to compare against
 		}
-		if c == nil || len(c.InboundIDs) != 1 || inboundEngine[c.InboundIDs[0]] != ap.Engine || !c.Enable || !c.Unlimited {
+		if c == nil || len(c.InboundIDs) != 1 || inboundEngine[c.InboundIDs[0]] != ap.Engine || !c.Enable || !c.Unlimited || c.Extras {
 			out = append(out, id)
 		}
 	}

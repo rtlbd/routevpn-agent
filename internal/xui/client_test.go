@@ -97,14 +97,14 @@ func TestNoProxyConfigured(t *testing.T) {
 
 func TestHeadersAndBasePath(t *testing.T) {
 	f, c := newFake(t, func(w http.ResponseWriter, r *http.Request) {
-		reply(w, true, "", map[string]any{"panelVersion": "3.10.0", "uptime": 77,
+		reply(w, true, "", map[string]any{"panelVersion": "3.12.0", "uptime": 77,
 			"xray": map[string]any{"state": "running", "errorMsg": "", "version": "26.1"}, "appStats": map[string]any{"uptime": 12}})
 	})
 	st, err := c.Status(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.PanelVersion != "3.10.0" || st.Uptime != 77 || st.Xray.State != "running" || st.Xray.Version != "26.1" || st.AppStats.Uptime != 12 {
+	if st.PanelVersion != "3.12.0" || st.Uptime != 77 || st.Xray.State != "running" || st.Xray.Version != "26.1" || st.AppStats.Uptime != 12 {
 		t.Fatalf("%+v", st)
 	}
 	r := f.last(t)
@@ -180,7 +180,7 @@ func TestRedirectNotFollowed(t *testing.T) {
 	_, c := newFake(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/login") {
 			followed.Add(1)
-			reply(w, true, "", map[string]any{"panelVersion": "3.10.0"})
+			reply(w, true, "", map[string]any{"panelVersion": "3.12.0"})
 			return
 		}
 		http.Redirect(w, r, "/base/login", http.StatusFound)
@@ -359,17 +359,17 @@ func TestBodyCap(t *testing.T) {
 }
 
 func TestInbounds(t *testing.T) {
-	// The shape of /panel/api/inbounds/list in v3.10.0 (abridged).
+	// The shape of /panel/api/inbounds/list in v3.12.0 (abridged).
 	const body = `{"success":true,"msg":"","obj":[
 	 {"id":3,"up":0,"down":0,"total":0,"remark":"awg","enable":true,"expiryTime":0,"listen":"","port":51820,"protocol":"amneziawg",
 	  "settings":{"server":{"privateKey":"cHJpdmF0ZQ==","publicKey":"cHVibGlj","subnetIp":"10.8.1.0","subnetCidr":24,"mtu":1420,
 	   "ipv6Enabled":true,"ipv6Subnet":"fd86::/120","jc":4,"jmin":40,"jmax":70,"s1":20,"s2":30,"s3":0,"s4":0,
-	   "h1":"1000","h2":"2000","h3":"3000","h4":"4000","i1":"<r 16>","randomTrailers":false,"disableCookies":false},"clients":[]},
-	  "tag":"inbound-51820","sniffing":{}},
+	   "h1":"1000","h2":"2000","h3":"3000","h4":"4000","i1":"<r 16>","randomTrailers":false,"disableCookies":false,"kernelMode":true},"clients":[]},
+	  "tag":"inbound-51820","sniffing":{},"originNodeGuid":"d1417400-aaa5-4d45-9e91-9401e4a404f7"},
 	 {"id":4,"enable":false,"remark":"old","listen":"0.0.0.0","port":51821,"protocol":"amneziawg",
 	  "settings":"{\"server\":{\"publicKey\":\"b2xk\",\"subnetIp\":\"10.9.0.0\",\"subnetCidr\":16,\"jc\":3,\"headerProtectionKey\":\"k\",\"randomTrailers\":true}}",
 	  "tag":"inbound-51821"},
-	 {"id":5,"enable":true,"port":443,"protocol":"vless","settings":{"clients":[]},"tag":"vless"}
+	 {"id":5,"enable":true,"port":443,"protocol":"vless","settings":{"clients":[]},"tag":"vless","nodeId":2}
 	]}`
 	f, c := newFake(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) })
 	list, err := c.Inbounds(context.Background())
@@ -389,8 +389,11 @@ func TestInbounds(t *testing.T) {
 	}
 	if s.PublicKey != "cHVibGlj" || s.SubnetIP != "10.8.1.0" || s.SubnetCIDR != 24 || s.MTU != 1420 || !s.IPv6Enabled ||
 		s.IPv6Subnet != "fd86::/120" || s.Jc != 4 || s.Jmin != 40 || s.Jmax != 70 || s.S1 != 20 || s.S2 != 30 ||
-		s.H1 != "1000" || s.H4 != "4000" || s.I1 != "<r 16>" || s.RandomTrailers || s.HeaderProtectionKey != "" {
+		s.H1 != "1000" || s.H4 != "4000" || s.I1 != "<r 16>" || s.RandomTrailers || s.HeaderProtectionKey != "" || !s.KernelMode {
 		t.Fatalf("%+v", s)
+	}
+	if in.NodeID != nil || list[2].NodeID == nil || *list[2].NodeID != 2 {
+		t.Fatalf("node IDs: %v %v", in.NodeID, list[2].NodeID)
 	}
 	// Settings given as a JSON string (older builds).
 	s2, err := list[1].AWG()
@@ -406,6 +409,56 @@ func TestInbounds(t *testing.T) {
 	// No server block.
 	if _, err := list[2].AWG(); err == nil || !strings.Contains(err.Error(), "no server settings") {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestClientExtras(t *testing.T) {
+	for raw, want := range map[string]bool{
+		`{}`:                                false,
+		`{"wireguardDevices":null}`:         false,
+		`{"wireguardDevices":[]}`:           false,
+		`{"wireguardDevices":[ ]}`:          false,
+		`{"wireguardDevices":{}}`:           true, // not a list: treated as set
+		`{"wireguardDevices":"x"}`:          true,
+		`{"wireguardDevices":[{"id":"x"}]}`: true,
+		`{"forwardedPorts":""}`:             false,
+		`{"forwardedPorts":"80"}`:           true,
+		`{"preSharedKey":""}`:               false,
+		`{"preSharedKey":"a2V5"}`:           true,
+	} {
+		var r ClientRecord
+		if err := json.Unmarshal([]byte(raw), &r); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.ClientExtras.Any(); got != want {
+			t.Errorf("%s: Any() = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+func TestAPITokensAndNodes(t *testing.T) {
+	f, c := newFake(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/base/panel/api/setting/apiTokens":
+			_, _ = io.WriteString(w, `{"success":true,"obj":[{"id":1,"name":"routevpn-agent","enabled":true,"createdAt":1,"scope":"admin","expiresAt":0},`+
+				`{"id":2,"name":"m","enabled":false,"scope":"node-sync"}]}`)
+		case "/base/panel/api/nodes/list":
+			_, _ = io.WriteString(w, `{"success":true,"obj":[{"id":1,"name":"de-1","address":"de1.example.com","port":2053}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	toks, err := c.APITokens(context.Background())
+	if err != nil || len(toks) != 2 || toks[0] != (APIToken{Name: "routevpn-agent", Enabled: true, Scope: "admin"}) ||
+		toks[1] != (APIToken{Name: "m", Scope: "node-sync"}) {
+		t.Fatalf("%+v %v", toks, err)
+	}
+	if r := f.last(t); r.Method != http.MethodGet {
+		t.Fatal(r.Method)
+	}
+	nodes, err := c.Nodes(context.Background())
+	if err != nil || len(nodes) != 1 || nodes[0].Name != "de-1" || nodes[0].Address != "de1.example.com" {
+		t.Fatalf("%+v %v", nodes, err)
 	}
 }
 

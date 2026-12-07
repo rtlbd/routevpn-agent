@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs (or upgrades) the RouteVPN Agent on a node that runs 3x-ui v3.10.0.
+# Installs (or upgrades) the RouteVPN Agent on a node that runs 3x-ui v3.12.0.
 #
 #   sudo ./install.sh --core core.example.com:9443 --ca-file core-ca.pem
 #
@@ -126,9 +126,9 @@ xui=
 for c in /usr/local/x-ui/x-ui "$(command -v x-ui 2>/dev/null || true)"; do
   if [ -n "$c" ] && [ -x "$c" ] && "$c" -v 2>/dev/null | grep -q '^[0-9]'; then xui=$c; break; fi
 done
-[ -n "$xui" ] || die "3x-ui not found (expected /usr/local/x-ui/x-ui); install 3x-ui v3.10.0 first"
+[ -n "$xui" ] || die "3x-ui not found (expected /usr/local/x-ui/x-ui); install 3x-ui v3.12.0 first"
 xui_version=$("$xui" -v 2>/dev/null)
-[ "$xui_version" = 3.10.0 ] || die "3x-ui $xui_version is not supported: the Agent manages 3x-ui v3.10.0 only"
+[ "$xui_version" = 3.12.0 ] || die "3x-ui $xui_version is not supported: the Agent manages 3x-ui v3.12.0 only"
 show=$("$xui" setting -show 2>/dev/null) || die "cannot read the 3x-ui settings ($xui setting -show)"
 if printf '%s\n' "$show" | grep -q '^hasDefaultCredential: true'; then
   die "3x-ui still has its default admin login (admin/admin); change it first: x-ui setting -username NAME -password PASSWORD"

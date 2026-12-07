@@ -17,7 +17,7 @@ so a typo cannot be silently ignored. Every command takes
 | `ENGINES` | (empty) | `id=port,...`: which AmneziaWG inbounds are engines. Empty: the only AmneziaWG inbound is engine `default`. IDs: `^[a-z0-9][a-z0-9_-]{0,31}$`. |
 | `STATE_DIR` | `/var/lib/routevpn-agent` | The node identity (`identity.pem`, `node.json`) and the local state (`agent.db`). Absolute path. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
-| `HANDSHAKE_INTERVAL` | `15s` | How often handshakes are reported (5s–10m). |
+| `HANDSHAKE_INTERVAL` | `15s` | How often handshakes are reported and 3x-ui's AmneziaWG device failures are read (5s–10m). |
 | `USAGE_INTERVAL` | `60s` | How often traffic counters are reported (10s–1h). |
 | `DRIFT_INTERVAL` | `5m` | How often 3x-ui is compared with the applied state (30s–24h). |
 | `BATCH_WINDOW` | `1s` | How long peer commands are gathered and then applied to 3x-ui in one change (0–5s; `0` applies each at once). Every client change on a 3x-ui inbound resets the sessions of all its clients for about 15 s, once per change ([3x-ui.md](3x-ui.md)). |

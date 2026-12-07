@@ -1,17 +1,23 @@
 //go:build xui
 
 // Package xuitest prepares a fresh 3x-ui panel for the integration tests
-// (test/xui/run.sh): it turns the subscription server off, as an operator
-// must before the Agent manages a panel.
+// (test/xui/run.sh): it turns the subscription server off with the Agent's
+// own secure-panel code, as an operator must before the Agent manages a
+// panel, and checks that this keeps the panel's secrets.
 package xuitest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/rtlbd/routevpn-agent/internal/xui"
 )
 
 func call(t *testing.T, url, token, path string, body []byte) json.RawMessage {
@@ -42,11 +48,39 @@ func TestPrepare(t *testing.T) {
 		t.Skip("run test/xui/run.sh")
 	}
 	token := strings.TrimSpace(string(raw))
-	var settings map[string]any
-	if err := json.Unmarshal(call(t, url, token, "/panel/api/setting/all", nil), &settings); err != nil {
-		t.Fatal(err)
+	read := func() map[string]any {
+		var s map[string]any
+		if err := json.Unmarshal(call(t, url, token, "/panel/api/setting/all", nil), &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
 	}
-	settings["subEnable"] = false
+	// Secrets an operator may have set. The panel returns them redacted
+	// (empty, with a has* flag); secure-panel sends the settings back and
+	// must not wipe them.
+	settings := read()
+	if settings["subEnable"] != true {
+		t.Fatalf("a fresh panel's subscription server is expected on: %v", settings["subEnable"])
+	}
+	settings["tgBotToken"], settings["ldapPassword"], settings["smtpPassword"] = "123456:test", "ldap-test", "smtp-test"
 	body, _ := json.Marshal(settings)
 	call(t, url, token, "/panel/api/setting/update", body)
+
+	c, err := xui.New(url, token, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := c.Secure(context.Background())
+	if err != nil || !slices.Contains(changed, "the subscription server is off") {
+		t.Fatalf("secure: %v %v", changed, err)
+	}
+	after := read()
+	if after["subEnable"] != false {
+		t.Fatal("the subscription server is still on")
+	}
+	for _, k := range []string{"hasTgBotToken", "hasLdapPassword", "hasSmtpPassword"} {
+		if after[k] != true {
+			t.Errorf("secure-panel lost a secret: %s = %v", k, after[k])
+		}
+	}
 }

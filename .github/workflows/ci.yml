@@ -1,7 +1,7 @@
 # Checks on every pull request and push to main: formatting, vet,
 # staticcheck, golangci-lint, govulncheck, go.mod tidiness, generated code,
 # shellcheck, unit tests with the race detector, and the integration tests
-# against the official 3x-ui v3.10.0 release (downloaded, sha256-checked).
+# against the official 3x-ui v3.12.0 release (downloaded, sha256-checked).
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["self-hosted","docker-runner"], like routevpn-core's CI. The
@@ -86,7 +86,7 @@ jobs:
       - run: go tool cover -func=coverage.out | tail -n 1
 
   xui:
-    name: Integration tests (real 3x-ui v3.10.0)
+    name: Integration tests (real 3x-ui v3.12.0)
     runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
     timeout-minutes: 20
     steps:

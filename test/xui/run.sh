@@ -1,5 +1,5 @@
 #!/bin/sh
-# Integration tests against a real 3x-ui v3.10.0 (make test-xui).
+# Integration tests against a real 3x-ui v3.12.0 (make test-xui).
 #
 # Starts the official 3x-ui release in a Debian container (panel on
 # loopback, subscription server off, an admin API token), then runs the
@@ -7,7 +7,7 @@
 # namespace, so the panel never leaves loopback.
 #
 # Environment:
-#   XUI_DIR       an extracted 3x-ui v3.10.0 release (the x-ui directory);
+#   XUI_DIR       an extracted 3x-ui v3.12.0 release (the x-ui directory);
 #                 without it the release is downloaded and its sha256 checked
 #   XUI_TEST_RUN  -run pattern (default: all)
 set -eu

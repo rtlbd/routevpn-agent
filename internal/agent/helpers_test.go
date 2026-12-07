@@ -135,6 +135,7 @@ type fakeEngine struct {
 	apply      func([]engine.Peer, []string) (*engine.Outcome, error)
 	clients    func() (map[string]*engine.Current, error)
 	handshakes func() ([]engine.Handshake, error)
+	devices    func() map[int]engine.DeviceEvent
 
 	inspects   int
 	ensured    []engine.Peer
@@ -234,14 +235,19 @@ func (f *fakeEngine) Clients(context.Context) (map[string]*engine.Current, map[s
 	return m, map[string]string{}, err
 }
 
-func (f *fakeEngine) Handshakes(context.Context, *engine.View) ([]engine.Handshake, error) {
+func (f *fakeEngine) Handshakes(context.Context, *engine.View) ([]engine.Handshake, map[int]engine.DeviceEvent, error) {
 	f.mu.Lock()
-	fn := f.handshakes
+	fn, dfn := f.handshakes, f.devices
 	f.mu.Unlock()
-	if fn == nil {
-		return nil, nil
+	var devices map[int]engine.DeviceEvent
+	if dfn != nil {
+		devices = dfn()
 	}
-	return fn()
+	if fn == nil {
+		return nil, devices, nil
+	}
+	hs, err := fn()
+	return hs, devices, err
 }
 
 func (f *fakeEngine) ensureCalls() []engine.Peer {

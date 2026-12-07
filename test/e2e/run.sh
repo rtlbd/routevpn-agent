@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end test of the Agent with the real RouteVPN Core, a real 3x-ui
-# v3.10.0 node and a real AmneziaWG client (make test-e2e). See run.py.
+# v3.12.0 node and real AmneziaWG clients, among them the official Linux
+# client (make test-e2e). See run.py.
 #
 # Needs a running Core stack started from a routevpn-core checkout with its
 # Compose file (docker compose up -d, development PKI in secrets/pki).
@@ -10,7 +11,8 @@
 #   COMPOSE_PROJECT_NAME  the Core stack's Compose project (default routevpn)
 #   E2E_API               the Core API (default http://127.0.0.1:${HTTP_PORT:-8080})
 #   E2E_MAILPIT           Mailpit (default http://127.0.0.1:${MAILPIT_UI_PORT:-8025})
-#   XUI_DIR               an extracted 3x-ui v3.10.0 release (else downloaded)
+#   XUI_DIR               an extracted 3x-ui v3.12.0 release (else downloaded)
+#   AWG_IMAGE             an image built by test/awg/image.sh (else built here)
 #   E2E_KEEP=1            keep the containers afterwards
 set -eu
 cd "$(dirname "$0")/../.."
@@ -39,5 +41,6 @@ mkdir "$work/image"
 CGO_ENABLED=0 go build -trimpath -o "$work/image/routevpn-agent-linux-$arch" ./cmd/routevpn-agent
 docker build -q --platform "linux/$arch" -t "$AGENT_IMAGE" -f Dockerfile "$work/image" >/dev/null
 XUI_IMAGE=$(test/xui/image.sh)
-export XUI_IMAGE AGENT_IMAGE E2E_WORK="$work/run"
+AWG_IMAGE="${AWG_IMAGE:-$(test/awg/image.sh)}"
+export XUI_IMAGE AWG_IMAGE AGENT_IMAGE E2E_WORK="$work/run"
 python3 -I test/e2e/run.py
