@@ -115,6 +115,12 @@ Core's rules, or its subnets overlap another engine's.
 
 ## Runtime facts
 
+- A deleted client is gone from `/panel/api/clients/list` as soon as the API
+  answers, but the running AmneziaWG interface can still pass its traffic
+  for a moment after that: in CI a request through a just-revoked peer got
+  through about 1 s after the Agent's change. The e2e test therefore
+  requires a revoked tunnel to stop within 10 s and to still be closed 20 s
+  after the revocation ([testing.md](testing.md)).
 - AmneziaWG runs **inside the panel process** (`amneziawgnet`); Xray carries
   the tunnel traffic onwards. An AmneziaWG interface runs only while its
   inbound has at least one enabled client, so "not running" is normal on an

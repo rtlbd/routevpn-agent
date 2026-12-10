@@ -103,6 +103,29 @@ def wait(what, fn, timeout=90, every=1.0):
     raise SystemExit(f"e2e: timed out waiting for {what} (last: {last})")
 
 
+def check_revoked(probe, what, stop_within=10, still_after=20):
+    """Checks that a revoked peer's tunnel stops passing traffic.
+
+    3x-ui's API answers (and lists the client as gone) slightly before the
+    running AmneziaWG interface drops the peer, so one probe right after the
+    panel change can still get through. The tunnel must stop within
+    stop_within seconds and still be closed still_after seconds after the
+    revocation, past the session reset that every client change causes.
+    """
+    start = time.time()
+    stopped = None
+    while time.time() - start < stop_within:
+        sent = time.time() - start
+        if not probe(3).startswith("200 "):
+            stopped = sent
+            break
+        time.sleep(1)
+    if stopped is None:
+        check(False, f"{what} (still passing after {stop_within} s)")
+    time.sleep(max(0, still_after - (time.time() - start)))
+    check(not probe(5).startswith("200 "), f"{what} (stopped after {stopped:.1f} s, still closed after {still_after} s)")
+
+
 # --- Core API -----------------------------------------------------------------
 
 def api(method, path, token=None, body=None, ok=(200, 201, 204)):
@@ -512,7 +535,7 @@ def main():
     api("POST", f"/api/v1/admin/peers/{conn2}/revoke", admin)
     wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn2}", cust)["status"] == "revoked", 60)
     check(f"rv-{conn2}" not in managed_clients(), "revoking it removed the official client's peer from 3x-ui")
-    check(not far("hello.txt", 5).startswith("200 "), "the official client's tunnel no longer passes traffic")
+    check_revoked(lambda t: far("hello.txt", t), "the official client's tunnel no longer passes traffic")
     sh("docker", "rm", "-f", OFFICIAL)
     shutil.rmtree(conf_dir)
     # The removal of the second peer resets the first device's session too.
@@ -610,7 +633,7 @@ def main():
     api("POST", f"/api/v1/admin/peers/{conn_id}/revoke", admin)
     wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn_id}", cust)["status"] == "revoked", 60)
     check(email not in managed_clients(), "the Agent removed the peer from 3x-ui")
-    check(not via_tunnel("hello.txt", 5).startswith("200 "), "the revoked device's tunnel no longer passes traffic")
+    check_revoked(lambda t: via_tunnel("hello.txt", t), "the revoked device's tunnel no longer passes traffic")
 
     step("logs")
     logs = agent_logs()

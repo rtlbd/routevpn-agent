@@ -45,7 +45,9 @@ checks, with nothing mocked:
    added, brought up with `awg-quick` (amneziawg-go, as on a system
    without the kernel module); its addresses and DNS servers, a handshake,
    a 2 MiB download to an address only the node reaches, and no traffic
-   once the connection is revoked;
+   within 10 s of the connection's revocation, still none 20 s after it
+   (the running interface drops a deleted client a moment after 3x-ui's
+   API answers: [3x-ui.md](3x-ui.md#runtime-facts));
 6. a client deleted by hand is reported as drift and restored;
 7. a 3x-ui service restart is detected, the Core runs an
    `engine_restarted` reconciliation, the tunnel recovers, and usage is not
@@ -55,7 +57,7 @@ checks, with nothing mocked:
    change each (`BATCH_WINDOW`), and the first device's tunnel recovers
    after the change's session reset;
 10. revoking the connection (as an administrator) removes the client and the
-   tunnel stops passing traffic;
+   tunnel stops passing traffic (within 10 s, still closed after 20 s);
 11. the Agent's log holds no token or key, no error and no AmneziaWG
     device failure.
 
@@ -103,8 +105,13 @@ against this repository.
 builds the binaries, builds the linux/amd64 and linux/arm64 images from
 them, scans the images with Trivy (fixable HIGH/CRITICAL fail the release),
 pushes `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z` (one tag for both
-architectures) and publishes the GitHub release. Attestations run only
-with the repository variable `ATTESTATIONS=true` ([install.md](install.md)).
+architectures) and publishes the GitHub release. If a release for the tag
+already exists (one published by hand in GitHub's UI, which also creates
+the tag), it adds the files to it and puts the install and image notes
+above its own. To release an existing tag again with the workflow on `main`
+(after a failed run), use Actions → release → Run workflow with the tag.
+Attestations run only with the repository variable `ATTESTATIONS=true`
+([install.md](install.md)).
 
 Both repositories are private, and neither job uses a key or a token: each
 repository has a small composite action (`.github/actions/agent-source`

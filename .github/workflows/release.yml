@@ -25,12 +25,19 @@ name: release
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  # Releases an existing tag again, with this workflow from the branch it is
+  # run on (main): for a tag whose own release run failed.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag on main (vX.Y.Z)"
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -47,10 +54,11 @@ jobs:
       id-token: write
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
           fetch-depth: 0
       - name: Check the tag
@@ -58,7 +66,11 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a release tag: $TAG"; exit 1; }
           git rev-parse --verify -q origin/main >/dev/null || { echo "origin/main was not fetched"; exit 1; }
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "$TAG is not on main"; exit 1; }
+          # The checked-out commit is the tag's (on a manual run, GITHUB_SHA is
+          # the branch's, not the tag's).
+          sha=$(git rev-parse HEAD)
+          [ "$sha" = "$(git rev-parse --verify -q "refs/tags/$TAG^{commit}")" ] || { echo "not the commit of $TAG"; exit 1; }
+          git merge-base --is-ancestor "$sha" origin/main || { echo "$TAG is not on main"; exit 1; }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -147,9 +159,19 @@ jobs:
           if [ "$ATTESTATIONS" = true ]; then
             verify="Verify a download: gh attestation verify FILE --repo $GITHUB_REPOSITORY; the image: gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY."
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "RouteVPN Agent $TAG" \
-            --notes "Install or upgrade: see docs/install.md. Container image: $IMAGE:$TAG ($IMAGE@$DIGEST). $verify" \
-            dist/routevpn-agent-linux-amd64 dist/routevpn-agent-linux-arm64 dist/install.sh dist/routevpn-agent.service dist/SHA256SUMS
+          notes="Install or upgrade: see docs/install.md. Container image: $IMAGE:$TAG ($IMAGE@$DIGEST). $verify"
+          files=(dist/routevpn-agent-linux-amd64 dist/routevpn-agent-linux-arm64 dist/install.sh dist/routevpn-agent.service dist/SHA256SUMS)
+          if body=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.body // ""' 2>/dev/null); then
+            # A release for the tag exists already (published by hand, or by
+            # an earlier run): add the files, replacing any of the same name,
+            # and put these notes above its own, without the previous run's.
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            body=$(printf '%s\n' "$body" | grep -v '^Install or upgrade: see docs/install.md. Container image: ' || true)
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "$(printf '%s\n\n%s' "$notes" "$body")"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "RouteVPN Agent $TAG" \
+              --notes "$notes" "${files[@]}"
+          fi
       - name: Summary
         env:
           ATTESTATIONS: ${{ vars.ATTESTATIONS }}
