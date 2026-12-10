@@ -21,11 +21,13 @@ type XUI struct {
 	// engines maps engine IDs to inbound ports; nil means "the only
 	// AmneziaWG inbound is the default engine".
 	engines map[string]int
+	// procNet is the kernel's socket tables (/proc/net; tests change it).
+	procNet string
 }
 
 // NewXUI returns the adapter.
 func NewXUI(c *xui.Client, engines map[string]int) *XUI {
-	return &XUI{c: c, engines: engines}
+	return &XUI{c: c, engines: engines, procNet: "/proc/net"}
 }
 
 // View is what the panel looks like now.

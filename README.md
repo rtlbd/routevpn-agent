@@ -8,8 +8,14 @@ and repairs drift. One static binary, systemd, no Docker, no open ports.
 
 ## Quick start
 
-On the Core: create the node, set its IP pools and issue an enrolment token
-([docs/install.md](docs/install.md#1-on-the-core-the-operator)).
+The simplest way: create the node in the Core's admin panel and paste the
+command it gives on a fresh Ubuntu or Debian server. It installs 3x-ui
+v3.12.0 (pinned and checksummed), creates the AmneziaWG inbound, opens its
+UDP port in the host firewall, and enrols and starts the Agent
+([docs/install.md](docs/install.md#one-command-setup-from-the-core)).
+
+By hand: on the Core, create the node, set its IP pools and issue an
+enrolment token ([docs/install.md](docs/install.md#1-on-the-core-the-operator)).
 
 On the node (3x-ui v3.12.0 with an AmneziaWG inbound), from a release
 directory:
@@ -26,7 +32,11 @@ journalctl -u routevpn-agent -f
 ```
 
 The Agent refuses to touch a panel that is not safe and says why
-(`routevpn-agent check`).
+(`routevpn-agent check`). On a server without 3x-ui, add `--install-xui
+--inbound PORT:CIDR --open-firewall` (and `--token-file FILE`).
+
+Commands: `enroll`, `check`, `secure-panel`, `create-inbound`, `run`,
+`status`, `version` (`routevpn-agent help`).
 
 Each release is also a container image, `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z`
 (linux/amd64, linux/arm64); running it: [docs/install.md](docs/install.md#docker).

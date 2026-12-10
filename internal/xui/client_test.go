@@ -597,6 +597,51 @@ func TestAddUpdateDelete(t *testing.T) {
 	}
 }
 
+func TestAddAWGInbound(t *testing.T) {
+	// The answer of /panel/api/inbounds/add in v3.12.0 (abridged): the
+	// inbound as stored, with the key pair the panel generated.
+	const answer = `{"success":true,"msg":"Inbound created","obj":{"id":9,"up":0,"down":0,"total":0,"remark":"routevpn",
+	 "enable":true,"expiryTime":0,"listen":"","port":51820,"protocol":"amneziawg","tag":"inbound-51820",
+	 "settings":{"server":{"privateKey":"cHJpdmF0ZQ==","publicKey":"cHVibGlj","subnetIp":"10.70.0.0","subnetCidr":24,"mtu":1420,
+	  "ipv6Enabled":false,"jc":5,"jmin":44,"jmax":300,"s1":17,"s2":120,"s3":0,"s4":0,"h1":"7","h2":"8","h3":"9","h4":"10",
+	  "kernelMode":false},"clients":[]}}}`
+	f, c := newFake(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, answer) })
+	server := NewAWGServer{SubnetIP: "10.70.0.0", SubnetCIDR: 24, Jc: 5, Jmin: 44, Jmax: 300, S1: 17, S2: 120,
+		H1: "7", H2: "8", H3: "9", H4: "10", PrimaryDNS: "1.1.1.1"}
+	in, err := c.AddAWGInbound(context.Background(), "routevpn", 51820, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.last(t)
+	if r.Method != http.MethodPost || r.Path != "/base/panel/api/inbounds/add" || r.CType != "application/json" {
+		t.Fatalf("%+v", r)
+	}
+	// Exactly the fields of the body known to work against the real panel
+	// (test/e2e/run.py), plus kernelMode.
+	want := `{"enable":true,"remark":"routevpn","listen":"","port":51820,"protocol":"amneziawg","settings":{"server":{` +
+		`"subnetIp":"10.70.0.0","subnetCidr":24,"ipv6Enabled":false,"kernelMode":false,"jc":5,"jmin":44,"jmax":300,` +
+		`"s1":17,"s2":120,"s3":0,"s4":0,"h1":"7","h2":"8","h3":"9","h4":"10","primaryDns":"1.1.1.1","secondaryDns":"",` +
+		`"randomTrailers":false,"disableCookies":false},"clients":[]}}`
+	if string(r.Body) != want {
+		t.Fatalf("body:\n%s\nwant:\n%s", r.Body, want)
+	}
+	if in.ID != 9 || in.Port != 51820 || in.Protocol != "amneziawg" || in.Tag != "inbound-51820" || !in.Enable {
+		t.Fatalf("%+v", in)
+	}
+	s, err := in.AWG()
+	if err != nil || s.PublicKey != "cHVibGlj" || s.SubnetIP != "10.70.0.0" || s.SubnetCIDR != 24 || s.Jmax != 300 {
+		t.Fatalf("%+v %v", s, err)
+	}
+
+	// A refusal (a port in use, say) is an APIError with the panel's message.
+	_, c = newFake(t, func(w http.ResponseWriter, r *http.Request) { reply(w, false, "Port already exists: 51820", nil) })
+	var apiErr *APIError
+	if _, err := c.AddAWGInbound(context.Background(), "routevpn", 51820, server); !errors.As(err, &apiErr) ||
+		!strings.Contains(apiErr.Msg, "Port already exists") {
+		t.Fatalf("%v", err)
+	}
+}
+
 // The zero values the panel relies on are sent even when not set: an
 // omitted enable disables a client; non-zero limits make 3x-ui remove it.
 func TestClientSpecAlwaysSendsZeroLimits(t *testing.T) {
@@ -720,7 +765,8 @@ func TestEveryCallSendsToken(t *testing.T) {
 	_, _, _ = c.BulkCreate(ctx, nil)
 	_, _, _ = c.BulkDelete(ctx, nil)
 	_, _ = c.AmneziaWGLogs(ctx, 1, "x")
-	if f.count() != 11 {
+	_, _ = c.AddAWGInbound(ctx, "routevpn", 51820, NewAWGServer{})
+	if f.count() != 12 {
 		t.Fatalf("%d requests", f.count())
 	}
 	f.mu.Lock()

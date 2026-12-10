@@ -345,6 +345,62 @@ func (in *Inbound) AWG() (*AWGServer, error) {
 	return st.Server, nil
 }
 
+// NewAWGServer is the server block of an AmneziaWG inbound to create. The
+// panel generates the key pair. Fields that are not here keep the panel's
+// defaults; the AmneziaWG 3.1 options are sent blank or false (ADR-0006)
+// and the I1..I5 signature packets are left out.
+type NewAWGServer struct {
+	SubnetIP    string `json:"subnetIp"`
+	SubnetCIDR  int    `json:"subnetCidr"`
+	IPv6Enabled bool   `json:"ipv6Enabled"`
+	KernelMode  bool   `json:"kernelMode"`
+
+	Jc   int64  `json:"jc"`
+	Jmin int64  `json:"jmin"`
+	Jmax int64  `json:"jmax"`
+	S1   int64  `json:"s1"`
+	S2   int64  `json:"s2"`
+	S3   int64  `json:"s3"`
+	S4   int64  `json:"s4"`
+	H1   string `json:"h1"`
+	H2   string `json:"h2"`
+	H3   string `json:"h3"`
+	H4   string `json:"h4"`
+
+	PrimaryDNS     string `json:"primaryDns"`
+	SecondaryDNS   string `json:"secondaryDns"`
+	RandomTrailers bool   `json:"randomTrailers"`
+	DisableCookies bool   `json:"disableCookies"`
+}
+
+// newInbound is the body of /panel/api/inbounds/add for an AmneziaWG
+// inbound, in the shape the real v3.12.0 accepts (test/e2e/run.py).
+type newInbound struct {
+	Enable   bool   `json:"enable"`
+	Remark   string `json:"remark"`
+	Listen   string `json:"listen"`
+	Port     int    `json:"port"`
+	Protocol string `json:"protocol"`
+	Settings struct {
+		Server  NewAWGServer      `json:"server"`
+		Clients []json.RawMessage `json:"clients"`
+	} `json:"settings"`
+}
+
+// AddAWGInbound creates an enabled AmneziaWG inbound on all interfaces
+// with no clients, and returns it as the panel stored it (with the
+// server's public key).
+func (c *Client) AddAWGInbound(ctx context.Context, remark string, port int, server NewAWGServer) (*Inbound, error) {
+	body := newInbound{Enable: true, Remark: remark, Port: port, Protocol: "amneziawg"}
+	body.Settings.Server = server
+	body.Settings.Clients = []json.RawMessage{} // [], not null
+	var out Inbound
+	if err := c.do(ctx, http.MethodPost, "/panel/api/inbounds/add", body, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // APIToken is an API token's metadata (the panel never returns the value).
 type APIToken struct {
 	Name    string `json:"name"`

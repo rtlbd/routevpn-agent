@@ -8,6 +8,14 @@
 | `make vet staticcheck golangci-lint vuln fmt-check tidy-check proto-check shellcheck` | static checks (CI runs them all) | Go, Docker for shellcheck |
 | `make proto-sync-check CORE_DIR=../routevpn-core` | the protocol copy equals the Core's | a Core checkout |
 
+`make test-xui` includes `TestRealPanelCreateInbound`: `create-inbound`'s
+inbound on the real panel, a second run that changes nothing, and its
+refusals. `install.sh` itself is only linted (`make shellcheck`) in CI: its
+`--install-xui`, `--secure-panel`, `--inbound` and `--open-firewall` steps
+need a server with systemd. Try changes to them on a throwaway Ubuntu or
+Debian VM with the command from [install.md](install.md#one-command-setup-from-the-core),
+and run it twice: the second run must change nothing.
+
 ## End-to-end test
 
 Start the Core's Compose stack in a `routevpn-core` checkout (its

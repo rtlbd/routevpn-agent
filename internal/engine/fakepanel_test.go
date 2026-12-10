@@ -45,6 +45,9 @@ type fakePanel struct {
 	bulkCreates, bulkDels []int
 	bulkDelEmails         [][]string
 
+	// addedInbounds are the bodies of /panel/api/inbounds/add requests.
+	addedInbounds []map[string]any
+
 	// xrayTemplate replaces defaultXrayTemplate when set.
 	xrayTemplate string
 
@@ -138,6 +141,22 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 		f.reply(w, true, "", f.nodes)
 	case get && path == "/panel/api/inbounds/list":
 		f.reply(w, true, "", f.inbounds)
+	case post && path == "/panel/api/inbounds/add":
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			f.reply(w, false, "bad request", nil)
+			return
+		}
+		f.addedInbounds = append(f.addedInbounds, body)
+		var stored map[string]any // a copy: addInbound fills in defaults
+		raw, _ := json.Marshal(body)
+		_ = json.Unmarshal(raw, &stored)
+		in, msg := f.addInbound(stored)
+		if msg != "" {
+			f.reply(w, false, msg, nil)
+			return
+		}
+		f.reply(w, true, "Inbound created", in)
 	case get && path == "/panel/api/clients/list":
 		list := []map[string]any{}
 		for _, e := range f.order {
@@ -299,6 +318,42 @@ func (f *fakePanel) add(sp xui.ClientSpec, inboundIDs []int) string {
 	f.clients[c.Email] = c
 	f.order = append(f.order, c.Email)
 	return ""
+}
+
+// addInbound stores an inbound like v3.12.0: a new ID and tag, and for
+// AmneziaWG a generated key pair and the defaults of the fields not sent.
+func (f *fakePanel) addInbound(body map[string]any) (map[string]any, string) {
+	port, _ := body["port"].(float64)
+	id := 1
+	for _, in := range f.inbounds {
+		if in["port"] == int(port) || in["port"] == port {
+			return nil, fmt.Sprintf("Port already exists: %v", port)
+		}
+		if n, _ := in["id"].(int); n >= id {
+			id = n + 1
+		}
+	}
+	in := map[string]any{"id": id, "up": 0, "down": 0, "total": 0, "expiryTime": 0, "tag": fmt.Sprintf("inbound-%d", int(port)),
+		"sniffing": map[string]any{}}
+	for k, v := range body {
+		in[k] = v
+	}
+	in["port"] = int(port)
+	if body["protocol"] == "amneziawg" {
+		settings, _ := body["settings"].(map[string]any)
+		server, _ := settings["server"].(map[string]any)
+		defaults := map[string]any{"privateKey": base64.StdEncoding.EncodeToString(testKey(0xffe)), "publicKey": serverKey,
+			"mtu": 1420, "externalInterface": "", "ipv6Subnet": "", "ipv6ExternalInterface": "", "kernelMode": false,
+			"i1": "", "i2": "", "i3": "", "i4": "", "i5": "", "headerProtectionKey": "", "contentPaddingAddition": "",
+			"rekeyAfterTime": "", "rekeyTimeout": "", "rejectAfterTime": "", "keepaliveTimeout": "", "maxHandshakeAttempts": ""}
+		for k, v := range defaults {
+			if _, ok := server[k]; !ok {
+				server[k] = v
+			}
+		}
+	}
+	f.inbounds = append(f.inbounds, in)
+	return in, ""
 }
 
 func (f *fakePanel) remove(email string) {

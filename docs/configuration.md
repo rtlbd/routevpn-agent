@@ -14,7 +14,7 @@ so a typo cannot be silently ignored. Every command takes
 | `XUI_SERVER_NAME` | (empty) | The panel's domain, for a panel with HTTPS or a domain set in 3x-ui: sent as the Host header and checked against its certificate. The connection still goes to `XUI_URL`'s loopback address. |
 | `XUI_CA_FILE` | system roots | The CA of an HTTPS panel's certificate, if it is not from a public CA. |
 | `XUI_TOKEN_FILE` | `/etc/routevpn-agent/xui-token` | The 3x-ui API token (admin scope). Refused if group- or world-readable. |
-| `ENGINES` | (empty) | `id=port,...`: which AmneziaWG inbounds are engines. Empty: the only AmneziaWG inbound is engine `default`. IDs: `^[a-z0-9][a-z0-9_-]{0,31}$`. |
+| `ENGINES` | (empty) | `id=port,...`: which AmneziaWG inbounds are engines. Empty: the only AmneziaWG inbound is engine `default`. IDs: `^[a-z0-9][a-z0-9_-]{0,31}$`. `install.sh --inbound PORT:CIDR` writes `default=PORT`. |
 | `STATE_DIR` | `/var/lib/routevpn-agent` | The node identity (`identity.pem`, `node.json`) and the local state (`agent.db`). Absolute path. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 | `HANDSHAKE_INTERVAL` | `15s` | How often handshakes are reported and 3x-ui's AmneziaWG device failures are read (5s–10m). |
@@ -36,6 +36,7 @@ the Core without changing anything.
 | `/var/lib/routevpn-agent/identity.pem` | 0600 | the node's private key and certificate |
 | `/var/lib/routevpn-agent/node.json` | 0600 | node ID, Core address, enrolment time |
 | `/var/lib/routevpn-agent/agent.db` | 0600 | applied peers, tombstones, usage epochs |
+| `/root/routevpn-xui-credentials` | 0600 root | the 3x-ui admin login, when `install.sh --install-xui` set it |
 
 Back up `identity.pem` and `node.json` if you want to restore a node without
 re-enrolling; `agent.db` is rebuilt by the next reconciliation.
