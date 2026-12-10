@@ -103,8 +103,13 @@ against this repository.
 builds the binaries, builds the linux/amd64 and linux/arm64 images from
 them, scans the images with Trivy (fixable HIGH/CRITICAL fail the release),
 pushes `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z` (one tag for both
-architectures) and publishes the GitHub release. Attestations run only
-with the repository variable `ATTESTATIONS=true` ([install.md](install.md)).
+architectures) and publishes the GitHub release. If a release for the tag
+already exists (one published by hand in GitHub's UI, which also creates
+the tag), it adds the files to it and puts the install and image notes
+above its own. To release an existing tag again with the workflow on `main`
+(after a failed run), use Actions → release → Run workflow with the tag.
+Attestations run only with the repository variable `ATTESTATIONS=true`
+([install.md](install.md)).
 
 Both repositories are private, and neither job uses a key or a token: each
 repository has a small composite action (`.github/actions/agent-source`
