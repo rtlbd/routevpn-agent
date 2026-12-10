@@ -45,7 +45,9 @@ checks, with nothing mocked:
    added, brought up with `awg-quick` (amneziawg-go, as on a system
    without the kernel module); its addresses and DNS servers, a handshake,
    a 2 MiB download to an address only the node reaches, and no traffic
-   once the connection is revoked;
+   within 10 s of the connection's revocation, still none 20 s after it
+   (the running interface drops a deleted client a moment after 3x-ui's
+   API answers: [3x-ui.md](3x-ui.md#runtime-facts));
 6. a client deleted by hand is reported as drift and restored;
 7. a 3x-ui service restart is detected, the Core runs an
    `engine_restarted` reconciliation, the tunnel recovers, and usage is not
@@ -55,7 +57,7 @@ checks, with nothing mocked:
    change each (`BATCH_WINDOW`), and the first device's tunnel recovers
    after the change's session reset;
 10. revoking the connection (as an administrator) removes the client and the
-   tunnel stops passing traffic;
+   tunnel stops passing traffic (within 10 s, still closed after 20 s);
 11. the Agent's log holds no token or key, no error and no AmneziaWG
     device failure.
 
