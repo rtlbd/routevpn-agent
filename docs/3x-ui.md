@@ -8,6 +8,32 @@ and `make test-e2e`. Most of it was first observed on v3.10.0, which the
 Agent managed before; where v3.12.0 differs, this page says so. Another
 version is refused until it has been verified the same way.
 
+The Agent never upgrades 3x-ui. `install.sh --install-xui` (used by the
+Core's one-command setup, [install.md](install.md#one-command-setup-from-the-core))
+installs it on a server that has none: exactly this release, downloaded from
+GitHub and checked against sha256 values pinned in `install.sh`:
+
+| File | sha256 |
+|---|---|
+| `x-ui-linux-amd64.tar.gz` | `1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2` |
+| `x-ui-linux-arm64.tar.gz` | `0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3` |
+
+The amd64 value is the one the tests have used since v3.12.0 was adopted.
+The arm64 value was computed from the GitHub download on 2026-12-10; the
+arm64 release has not run in our tests. Both equal the `.sha256` files
+published with the release, as fetched that day. The installer does what
+3x-ui's own `install.sh` does for a systemd distribution (files in
+`/usr/local/x-ui`, `x-ui.sh` as `/usr/bin/x-ui`, the release's
+`x-ui.service.debian`, `.rhel` or `.arch` by the distribution's `ID`, and
+the same `x-ui.service.d/10-xui-sandbox.conf` drop-in), with these
+differences: files are owned by root (the archive says uid 1001); `x-ui.sh`
+comes from the checked archive (identical to the tag's copy); the panel is
+bound to 127.0.0.1 before its first start; no SSL certificate, PostgreSQL,
+fail2ban or extra packages are set up, and `x-ui migrate` is not run (a new
+database needs none). The random login is set with `x-ui setting -username
+-password -port -webBasePath -listenIP`, and each change must report success
+(the CLI can print an error and exit 0).
+
 ## What the Agent refuses (nothing is applied, status DOWN)
 
 | Finding | Why | Fix |
@@ -150,6 +176,13 @@ Core's rules, or its subnets overlap another engine's.
   with only the listen and subscription settings changed, keeps them
   (checked by `make test-xui`).
 - A fresh v3.12.0 panel, like v3.10.0, has the default admin login (the
-  installer refuses it) and its subscription server on, on all interfaces.
+  installer refuses it, or replaces it with `--install-xui`) and its
+  subscription server on, on all interfaces.
+- `inbounds/add` with the body `create-inbound` sends (the shape of
+  `test/e2e/run.py`, plus `kernelMode: false`) creates the inbound with a
+  generated key pair and answers with it (checked by
+  `TestRealPanelCreateInbound`). Because a device may silently fail to
+  listen on a UDP port another program holds ("a taken port" above),
+  `create-inbound` first checks `/proc/net/udp{,6}` itself.
 - The default Xray template blocks private destinations; tunnel traffic to
   the public internet is unaffected.

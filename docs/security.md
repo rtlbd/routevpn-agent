@@ -55,15 +55,39 @@ the repository variable `ATTESTATIONS=true` and a GitHub plan that offers
 them for private repositories; [install.md](install.md)); the installer then
 copies the binary and the unit into a root-only directory, checks the copies
 against exactly one `SHA256SUMS` line each, and installs from there. It
-refuses a panel with the default `admin/admin` login and never takes the
-enrolment token from the command line.
+refuses a panel with the default `admin/admin` login (unless `--install-xui`
+replaces it) and never takes the enrolment token from the command line.
+
+With `--install-xui` (the Core's one-command setup) there are two more
+trust points:
+
+- **The 3x-ui release.** It is downloaded from GitHub over HTTPS and
+  installed only if its sha256 equals the value pinned in `install.sh`
+  (which `SHA256SUMS`, and the Core's setup script, cover). A different
+  file, a newer release or a replaced tag is refused. The files are made
+  root's before they are put in place. 3x-ui itself runs as root, as its
+  own installer sets it up.
+- **The panel login.** A random user name, password (128 bits), base path
+  and port are generated from `/dev/urandom`; the panel listens on
+  127.0.0.1 only. The login is written to `/root/routevpn-xui-credentials`
+  (0600, root) before it is set, and only the path is printed. It is
+  passed to `x-ui setting` on its command line, the only way the 3x-ui CLI
+  takes it, so other local users could see it in `ps` for that moment (on
+  a fresh server there are none). Between 3x-ui's first start and
+  `--secure-panel` (seconds) its subscription server listens on all
+  interfaces, with nothing to publish (no clients yet).
+
+`--open-firewall` only adds an allow rule for the inbound's UDP port to an
+active ufw or firewalld; it never enables a firewall or touches other rules.
 
 ## Residual risks
 
 - The 3x-ui API token is admin-equivalent. Anyone who can read it, or run
   code as the `routevpn-agent` user or root, controls the panel.
 - 3x-ui itself runs as root and is outside RouteVPN's control. Keep it at a
-  verified version and its admin login strong; the Agent does not manage it.
+  verified version and its admin login strong; the Agent installs it only
+  with `--install-xui` and never upgrades it. Whoever can read
+  `/root/routevpn-xui-credentials` (root) has the panel's admin login.
 - A failed AmneziaWG interface (for example a port taken by another
   program) is not detected as unhealthy: 3x-ui reports no per-inbound state.
   The Core still sees the missing handshakes.

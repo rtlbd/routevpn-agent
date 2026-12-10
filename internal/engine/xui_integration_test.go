@@ -486,3 +486,78 @@ func TestRealPanelDeviceDown(t *testing.T) {
 		}
 	}
 }
+
+// TestRealPanelCreateInbound: create-inbound makes an inbound the real
+// panel accepts and the Agent uses as an engine, with the parameters it
+// drew; running it again changes nothing, and a taken port or an
+// overlapping subnet is refused.
+func TestRealPanelCreateInbound(t *testing.T) {
+	p := newPanel(t)
+	ctx := context.Background()
+	const port = 51930
+	subnet := netip.MustParsePrefix("10.93.0.0/16")
+	x := NewXUI(p.c, nil)
+
+	res, err := x.CreateInbound(ctx, port, subnet, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Engine.InboundID
+	t.Cleanup(func() { p.api(fmt.Sprintf("/panel/api/inbounds/del/%d", id), map[string]any{}) })
+	if !res.Created || res.Engine.ListenPort != port || res.Engine.IPv4 != subnet || res.Engine.HasIPv6() || len(res.Engine.PublicKey) != 32 {
+		t.Fatalf("create: %+v %+v", res, res.Engine)
+	}
+
+	// The engine as the Agent sees it, with the parameters that were drawn.
+	v, err := NewXUI(p.c, map[string]int{DefaultID: port}).Inspect(ctx)
+	if err != nil || v.Fatal != "" || len(v.Engines) != 1 {
+		t.Fatalf("inspect: %+v %v", v, err)
+	}
+	e := v.Engines[DefaultID]
+	if e.InboundID != id || e.IPv4 != subnet || e.Params["Jc"] != res.Engine.Params["Jc"] || e.Params["H4"] != res.Engine.Params["H4"] ||
+		e.Params["S3"] != "" || e.Params["I1"] != "" {
+		t.Fatalf("engine: %+v, created %+v", e, res.Engine)
+	}
+	for _, k := range []string{"Jc", "Jmin", "Jmax", "S1", "S2", "H1", "H2", "H3", "H4"} {
+		if e.Params[k] == "" {
+			t.Fatalf("engine params: %v", e.Params)
+		}
+	}
+	list, err := p.c.Inbounds(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created *xui.Inbound
+	for i := range list {
+		if list[i].ID == id {
+			created = &list[i]
+		}
+	}
+	s, err := created.AWG()
+	if err != nil || s.KernelMode || s.IPv6Enabled || s.ExternalInterface != "" || s.RandomTrailers || s.DisableCookies ||
+		s.HeaderProtectionKey != "" || created.Remark != InboundRemark || !created.Enable {
+		t.Fatalf("stored: %+v %+v %v", created, s, err)
+	}
+	t.Logf("created inbound %d: Jc=%d Jmin=%d Jmax=%d S1=%d S2=%d H1..H4=%s,%s,%s,%s", id, s.Jc, s.Jmin, s.Jmax, s.S1, s.S2, s.H1, s.H2, s.H3, s.H4)
+
+	// Again: a no-op.
+	res, err = x.CreateInbound(ctx, port, subnet, rand.Reader)
+	if err != nil || res.Created || res.Engine.InboundID != id {
+		t.Fatalf("again: %+v %v", res, err)
+	}
+	after, err := p.c.Inbounds(ctx)
+	if err != nil || len(after) != len(list) {
+		t.Fatalf("again: %d inbounds, then %d (%v)", len(list), len(after), err)
+	}
+
+	// Refusals: the port with another subnet, and an overlapping subnet.
+	if _, err := x.CreateInbound(ctx, port, netip.MustParsePrefix("10.94.0.0/16"), rand.Reader); err == nil || !strings.Contains(err.Error(), "instead of") {
+		t.Fatalf("another subnet: %v", err)
+	}
+	if _, err := x.CreateInbound(ctx, port+1, netip.MustParsePrefix("10.93.4.0/24"), rand.Reader); err == nil || !strings.Contains(err.Error(), "overlaps") {
+		t.Fatalf("overlap: %v", err)
+	}
+	if after, err = p.c.Inbounds(ctx); err != nil || len(after) != len(list) {
+		t.Fatalf("a refusal changed the panel: %d inbounds, then %d (%v)", len(list), len(after), err)
+	}
+}

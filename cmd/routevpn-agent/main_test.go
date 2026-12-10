@@ -31,6 +31,7 @@ import (
 
 	agentv1 "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1"
 	"github.com/rtlbd/routevpn-agent/internal/agent"
+	"github.com/rtlbd/routevpn-agent/internal/config"
 	"github.com/rtlbd/routevpn-agent/internal/identity"
 )
 
@@ -504,6 +505,52 @@ func TestCleanRemovesTerminalControls(t *testing.T) {
 	} {
 		if got := clean(in); got != want {
 			t.Errorf("clean(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// create-inbound checks its arguments before it reads the configuration or
+// talks to 3x-ui.
+func TestCreateInboundArguments(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.conf")
+	for _, tc := range []struct {
+		args []string
+		err  string
+	}{
+		{[]string{"--subnet", "10.70.0.0/16"}, "--port must be 1-65535"},
+		{[]string{"--port", "70000", "--subnet", "10.70.0.0/16"}, "--port must be 1-65535"},
+		{[]string{"--port", "51820"}, "--subnet: subnet \"\" is not a CIDR prefix"},
+		{[]string{"--port", "51820", "--subnet", "8.8.8.0/24"}, "must be inside 10.0.0.0/8"},
+		{[]string{"--port", "51820", "--subnet", "10.70.0.1/16"}, "use the network address 10.70.0.0/16"},
+		{[]string{"--port", "51820", "--subnet", "10.70.0.0/30"}, "/16 to /29"},
+		{[]string{"--port", "51820", "--subnet", "10.70.0.0/16", "extra"}, "unexpected arguments"},
+		{[]string{"--port", "51820", "--subnet", "10.70.0.0/16"}, "missing.conf"},
+	} {
+		_, errOut, code := runMain(t, "", append([]string{"create-inbound", "--config", missing}, tc.args...)...)
+		if code != 1 || !strings.Contains(errOut, tc.err) {
+			t.Errorf("%v: exit %d, %q; want %q", tc.args, code, errOut, tc.err)
+		}
+	}
+	if out, _, _ := runMain(t, "", "help"); !strings.Contains(out, "create-inbound --port N --subnet CIDR") {
+		t.Errorf("usage does not list create-inbound: %q", out)
+	}
+}
+
+func TestEnginesHint(t *testing.T) {
+	for _, tc := range []struct {
+		engines map[string]int
+		awg     int
+		want    string
+	}{
+		{nil, 1, ""},
+		{nil, 2, "3x-ui has 2 AmneziaWG inbounds: list the RouteVPN ones in ENGINES in agent.conf (for example ENGINES=default=51820)"},
+		{map[string]int{"default": 51820}, 2, ""},
+		{map[string]int{"default": 51820, "alt": 51821}, 3, ""},
+		{map[string]int{"default": 51821}, 2, "ENGINES in agent.conf does not list port 51820 (default=51821)"},
+	} {
+		got := enginesHint(&config.Config{Engines: tc.engines}, "agent.conf", 51820, tc.awg)
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%v, %d: %q, want %q", tc.engines, tc.awg, got, tc.want)
 		}
 	}
 }

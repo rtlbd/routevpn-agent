@@ -3,6 +3,8 @@
 //
 //	routevpn-agent enroll    enrol this node with a one-time token
 //	routevpn-agent check     check the configuration, 3x-ui and the Core connection
+//	routevpn-agent create-inbound --port N --subnet CIDR
+//	                         create the node's AmneziaWG inbound in 3x-ui (once)
 //	routevpn-agent run       run the Agent (systemd runs this)
 //	routevpn-agent status    show the node's identity and engines
 //	routevpn-agent version   print the version
@@ -13,6 +15,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -60,6 +63,8 @@ func main() {
 		err = check(args)
 	case "secure-panel":
 		err = securePanel(args)
+	case "create-inbound":
+		err = createInbound(args)
 	case "run":
 		err = run(args)
 	case "status":
@@ -88,6 +93,10 @@ func usage(w io.Writer) {
   secure-panel
            bind the 3x-ui panel to 127.0.0.1 and turn a public
            subscription server off (restart 3x-ui afterwards)
+  create-inbound --port N --subnet CIDR
+           create the node's AmneziaWG inbound in 3x-ui with fresh
+           obfuscation parameters; does nothing if it exists, refuses a
+           taken port or an overlapping subnet
   run      run the Agent (systemd runs this)
   status   show the node's identity and engines
   version  print the version
@@ -196,6 +205,67 @@ func securePanel(args []string) error {
 	}
 	fmt.Println("Restart 3x-ui to apply: systemctl restart x-ui")
 	return nil
+}
+
+// createInbound creates the AmneziaWG inbound the Core assigned to this
+// node (port and subnet), once. It changes nothing else in 3x-ui.
+func createInbound(args []string) error {
+	fs, path := flags("create-inbound", args)
+	port := fs.Int("port", 0, "UDP port of the inbound (1-65535)")
+	subnetArg := fs.String("subnet", "", "IPv4 subnet of the inbound, e.g. 10.70.0.0/16 (/16 to /29, private)")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if !engine.ValidPort(*port) {
+		return errors.New("--port must be 1-65535")
+	}
+	subnet, err := engine.ParseSubnet(*subnetArg)
+	if err != nil {
+		return fmt.Errorf("--subnet: %w", err)
+	}
+	cfg, err := config.Load(*path)
+	if err != nil {
+		return err
+	}
+	c, err := panelClient(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*cfg.XUITimeout)
+	defer cancel()
+	res, err := engine.NewXUI(c, cfg.Engines).CreateInbound(ctx, *port, subnet, rand.Reader)
+	if err != nil {
+		return err
+	}
+	e := res.Engine
+	if res.Created {
+		fmt.Printf("Created the AmneziaWG inbound %d: UDP port %d, subnet %s, public key %s.\n", e.InboundID, e.ListenPort, e.IPv4, engine.KeyString(e.PublicKey))
+	} else {
+		fmt.Printf("The AmneziaWG inbound %d (UDP port %d, subnet %s) exists; nothing changed.\n", e.InboundID, e.ListenPort, e.IPv4)
+	}
+	if hint := enginesHint(cfg, *path, *port, res.AWGInbounds); hint != "" {
+		fmt.Println(hint)
+	}
+	return nil
+}
+
+// enginesHint says how to make the inbound on port an engine when the
+// configuration does not already: with ENGINES unset only a panel's single
+// AmneziaWG inbound is one (engine "default").
+func enginesHint(cfg *config.Config, path string, port, awgInbounds int) string {
+	if cfg.Engines == nil {
+		if awgInbounds > 1 {
+			return fmt.Sprintf("Note: 3x-ui has %d AmneziaWG inbounds: list the RouteVPN ones in ENGINES in %s (for example ENGINES=default=%d).", awgInbounds, path, port)
+		}
+		return ""
+	}
+	for _, p := range cfg.Engines {
+		if p == port {
+			return ""
+		}
+	}
+	return fmt.Sprintf("Note: ENGINES in %s does not list port %d (%s): add it, or the Agent leaves this inbound alone.", path, port, config.FormatEngines(cfg.Engines))
 }
 
 func enroll(args []string) error {
