@@ -23,7 +23,12 @@ records the session and the usage; the official client brings the Core's
 configuration up with awg-quick and moves data through the tunnel; drift (a client deleted by hand) and a
 3x-ui restart are repaired by reconciliation; peer commands that arrive
 together reach 3x-ui as one change; revoking a connection removes the peer.
-Nothing here is mocked.
+Engine settings (the Core's ADR-0035): the Core takes the node's server key
+over (adopted, or generated and pushed when settings exist); an
+administrator changes the settings, the Agent applies them, the old
+configuration stops working, the customer is e-mailed, and the configuration
+the Core issues again (with the device key it keeps, ADR-0034) works through
+the official client. Nothing here is mocked.
 """
 import base64
 import hashlib
@@ -167,6 +172,46 @@ def admin_session():
     return access
 
 
+# The engine settings the test's node runs: the values its inbound is
+# created with, then the values an administrator changes them to. S3/S4 = 0
+# are written out, as a pasted configuration often has them.
+BASE_PARAMS = [("Jc", "4"), ("Jmin", "40"), ("Jmax", "70"), ("S1", "20"), ("S2", "30"), ("S3", "0"), ("S4", "0"),
+               ("H1", "1000"), ("H2", "2000"), ("H3", "3000"), ("H4", "4000")]
+NEW_PARAMS = [("Jc", "5"), ("Jmin", "50"), ("Jmax", "90"), ("S1", "24"), ("S2", "36"), ("S3", "0"), ("S4", "0"),
+              ("H1", "1100"), ("H2", "2200"), ("H3", "3300"), ("H4", "4400")]
+
+
+def reported_form(pairs):
+    """pairs as engines report them: S3/S4 = 0 is the same as absent."""
+    return {k: v for k, v in pairs if not (k in ("S3", "S4") and v == "0")}
+
+
+def param_list(pairs):
+    return [{"key": k, "value": v} for k, v in pairs]
+
+
+def vpn_settings(admin):
+    return api("GET", "/api/v1/admin/vpn/settings", admin)
+
+
+def save_settings(admin, pairs):
+    """Saves engine settings as the dashboard does: a preview, then the save
+    with the generation it was edited from and the count the preview showed.
+    Returns the generation and the preview."""
+    current = vpn_settings(admin)["settings"]
+    impact = api("POST", "/api/v1/admin/vpn/settings/preview", admin, {"params": param_list(pairs)})
+    if impact["unchanged"]:
+        return current["generation"], impact
+    saved = api("PUT", "/api/v1/admin/vpn/settings", admin, {
+        "params": param_list(pairs), "base_generation": current["generation"] if current else 0,
+        "confirm_affected_peers": impact["affected_peers"]})
+    return saved["settings"]["generation"], impact
+
+
+def engine_status(admin, node_id):
+    return next((e for e in vpn_settings(admin)["engines"] if e["node_id"] == node_id and e["engine_id"] == "default"), None)
+
+
 def mail_token(addr):
     def find():
         q = urllib.parse.quote("to:" + addr)
@@ -259,6 +304,23 @@ def managed_clients():
     return {c["email"]: c for c in panel(NODE, "GET", "/panel/api/clients/list") or [] if c["email"].startswith("rv-")}
 
 
+def inbound_server(inbound_id):
+    """The node's inbound's server settings as 3x-ui stores them."""
+    s = panel(NODE, "GET", f"/panel/api/inbounds/get/{inbound_id}")["settings"]
+    return (json.loads(s) if isinstance(s, str) else s)["server"]
+
+
+def srv_private_key(inbound_id):
+    """The node's server private key (only to check that no log holds it)."""
+    return inbound_server(inbound_id)["privateKey"]
+
+
+def mail_subjects(addr):
+    q = urllib.parse.quote("to:" + addr)
+    with urllib.request.urlopen(f"{MAILPIT}/api/v1/search?query={q}", timeout=5) as r:
+        return [m.get("Subject", "") for m in json.load(r).get("messages") or []]
+
+
 def agent_log_lines():
     return agent_logs().splitlines()
 
@@ -349,6 +411,15 @@ def main():
 
     step("Core: superadmin, node, IP pools, enrolment token")
     admin = admin_session()
+    # The Core holds one set of engine settings (ADR-0035). Without one it
+    # adopts the new node's server key; a stack an earlier run used has one,
+    # and then the Core generates the node's key and pushes it with the
+    # settings: the test's own, so the steps below see the same values.
+    if vpn_settings(admin)["settings"] is None:
+        key_source = "adopted"
+    else:
+        save_settings(admin, BASE_PARAMS)
+        key_source = "generated"
     region = "sg-e2e" + secrets.token_hex(3)
     node = api("POST", "/api/v1/admin/nodes", admin, {"name": "agent-" + region, "country_code": "SG", "city": "Singapore",
                "region_code": region, "public_host": NODE_IP, "vpn_port": 51820, "max_peers": 100, "bandwidth_mbps": 1000})
@@ -411,6 +482,25 @@ def main():
     eng = n["engine"]
     check(eng.get("ipv4_subnet") == V4 and eng.get("ipv6_subnet") == V6 and eng.get("listen_port") == 51820,
           f"the Core holds the engine as reported: {eng.get('ipv4_subnet')} {eng.get('ipv6_subnet')} port {eng.get('listen_port')}")
+
+    step("the Core takes the node's server key over (ADR-0035)")
+    def engine_in_sync(generation=None):
+        e = engine_status(admin, node_id)
+        if e and e["state"] == "in_sync" and (generation is None or e["applied_generation"] == generation):
+            return e
+        return None
+    e = wait("the node's engine to be in sync with the Core", engine_in_sync, 90, 2)
+    check(e["managed"] and e["connected"] and e["key_source"] == key_source,
+          f"the engine is managed by the Core, its key {e['key_source']} (expected {key_source})")
+    srv = inbound_server(inbound["id"])
+    if key_source == "adopted":
+        check(srv["publicKey"] == server_pub, "the node kept its own key: the Core adopted it (exported by the Agent)")
+    else:
+        check(srv["publicKey"] != server_pub and srv["jc"] == 4 and srv["h1"] == "1000",
+              "the Agent put the key the Core generated and the Core's settings into 3x-ui")
+        server_pub = srv["publicKey"]
+    reported = {p["key"]: p["value"] for p in api("GET", f"/api/v1/admin/nodes/{node_id}", admin)["engine"]["params"]}
+    check(reported == reported_form(BASE_PARAMS), f"the engine reports the test's parameters ({reported})")
     api("POST", f"/api/v1/admin/nodes/{node_id}/enable", admin)
 
     step("a customer connects a device")
@@ -482,37 +572,44 @@ def main():
     check(text.startswith("[Interface]\n") and "PrivateKey" not in text, "the Core's configuration file, without a private key")
     # What the customer's app does: put the device's private key in.
     conf = text.replace("[Interface]\n", f"[Interface]\nPrivateKey = {priv2}\n", 1)
-    v4, v6 = [a.strip() for a in view2["config"]["address"].split(",")]
     # A kernel booted without IPv6 (ipv6.disable=1) cannot take the IPv6
     # half: there, as a customer on such a system would have to, the test
     # drops it, and says so. Everywhere else the file is used as issued.
     ipv6 = os.path.exists("/proc/sys/net/ipv6")
-    if not ipv6:
-        lines = conf.splitlines(keepends=True)
-        conf = conf.replace(f"Address = {v4}, {v6}\n", f"Address = {v4}\n").replace("AllowedIPs = 0.0.0.0/0, ::/0\n", "AllowedIPs = 0.0.0.0/0\n")
-        check(len(conf.splitlines()) == len(lines) and v6 not in conf and "::/0" not in conf,
-              "this kernel has no IPv6 (ipv6.disable=1): the configuration's IPv6 address and route are left out")
     conf_dir = os.path.join(WORK, "awg")
-    os.makedirs(conf_dir, mode=0o700)
-    old = os.umask(0o077)
-    try:
-        with open(os.path.join(conf_dir, "awg0.conf"), "w") as f:
-            f.write(conf)
-    finally:
-        os.umask(old)
-    sh("docker", "rm", "-f", OFFICIAL, check_rc=False)
-    # awg-quick sets net.ipv4.conf.all.src_valid_mark (in the container's
-    # own network namespace), so /proc/sys must be writable there; IPv6 is
-    # turned on for the configuration's IPv6 address (Docker turns it off
-    # in containers on IPv4-only networks).
-    sh("docker", "run", "-d", "--name", OFFICIAL, "--network", NET, "--ip", OFFICIAL_IP, "--cap-add", "NET_ADMIN",
-       "--device", "/dev/net/tun", "--security-opt", "systempaths=unconfined",
-       *(["--sysctl", "net.ipv6.conf.all.disable_ipv6=0"] if ipv6 else []),
-       "-v", f"{conf_dir}:/etc/amnezia/amneziawg:ro", AWG_IMAGE,
-       "sh", "-c", "awg-quick up awg0 && exec sleep infinity")
+
+    def official_up(conf, address):
+        """Starts the official client's container and brings conf up with
+        awg-quick, as a Linux customer would. Returns the addresses."""
+        v4, v6 = [a.strip() for a in address.split(",")]
+        if not ipv6:
+            lines = conf.splitlines(keepends=True)
+            conf = conf.replace(f"Address = {v4}, {v6}\n", f"Address = {v4}\n").replace("AllowedIPs = 0.0.0.0/0, ::/0\n", "AllowedIPs = 0.0.0.0/0\n")
+            check(len(conf.splitlines()) == len(lines) and v6 not in conf and "::/0" not in conf,
+                  "this kernel has no IPv6 (ipv6.disable=1): the configuration's IPv6 address and route are left out")
+        sh("docker", "rm", "-f", OFFICIAL, check_rc=False)
+        shutil.rmtree(conf_dir, ignore_errors=True)
+        os.makedirs(conf_dir, mode=0o700)
+        old = os.umask(0o077)
+        try:
+            with open(os.path.join(conf_dir, "awg0.conf"), "w") as f:
+                f.write(conf)
+        finally:
+            os.umask(old)
+        # awg-quick sets net.ipv4.conf.all.src_valid_mark (in the container's
+        # own network namespace), so /proc/sys must be writable there; IPv6 is
+        # turned on for the configuration's IPv6 address (Docker turns it off
+        # in containers on IPv4-only networks).
+        sh("docker", "run", "-d", "--name", OFFICIAL, "--network", NET, "--ip", OFFICIAL_IP, "--cap-add", "NET_ADMIN",
+           "--device", "/dev/net/tun", "--security-opt", "systempaths=unconfined",
+           *(["--sysctl", "net.ipv6.conf.all.disable_ipv6=0"] if ipv6 else []),
+           "-v", f"{conf_dir}:/etc/amnezia/amneziawg:ro", AWG_IMAGE,
+           "sh", "-c", "awg-quick up awg0 && exec sleep infinity")
+        return v4, v6
 
     def official(*cmd):
         return subprocess.run(["docker", "exec", OFFICIAL, *cmd], capture_output=True, text=True)
+    v4, v6 = official_up(conf, view2["config"]["address"])
     up = wait("awg-quick to bring the interface up", lambda: official("awg", "show", "awg0", "public-key").returncode == 0 or None, 30)
     check(up and official("awg", "show", "awg0", "public-key").stdout.strip() == pub2, "awg-quick brought the configuration up (amneziawg-go)")
     addrs = official("ip", "-o", "addr", "show", "dev", "awg0").stdout
@@ -635,11 +732,84 @@ def main():
     check(email not in managed_clients(), "the Agent removed the peer from 3x-ui")
     check_revoked(lambda t: via_tunnel("hello.txt", t), "the revoked device's tunnel no longer passes traffic")
 
+    step("engine settings: a device with a Core-held key (ADR-0034) on the current settings")
+    cust3, cust3_id = customer()
+    cust3_email = api("GET", "/api/v1/profile", cust3)["email"]
+    api("POST", "/api/v1/admin/subscriptions", admin, {"user_id": cust3_id, "plan_id": plan})
+    dev3 = api("POST", "/api/v1/devices", cust3, {"name": "Phone", "platform": "android"})
+    check(dev3.get("private_key_stored") is True, "a device registered without a public key: the Core generated and keeps its key")
+    dev3 = dev3["id"]
+    conn3 = wait("an eligible server", lambda: api("POST", "/api/v1/vpn/connect", cust3, {"device_id": dev3, "region_code": region}), 60, 2)["id"]
+    view3 = wait("the connection to become active", lambda: (lambda v: v if v["status"] == "active" else None)(
+        api("GET", f"/api/v1/vpn/connections/{conn3}", cust3)), 60)
+
+    def device_config():
+        return api("GET", f"/api/v1/devices/{dev3}/config", cust3)["text"]
+
+    def private_key_line(conf):
+        return next((l for l in conf.splitlines() if l.startswith("PrivateKey = ")), None)
+    old_conf = device_config()
+    priv3 = private_key_line(old_conf)
+    check(priv3 is not None and "Jc = 4\n" in old_conf and "H1 = 1000\n" in old_conf and f"PublicKey = {server_pub}\n" in old_conf,
+          "the device's complete configuration (with its private key) on the current settings")
+    official_up(old_conf, view3["config"]["address"])
+    r = wait("HTTP through the old configuration", lambda: (lambda s: s if s.startswith("200 ") else None)(far("hello.txt")), 60, 2)
+    check(r == "200 6", "the configuration the Core issued works through the tunnel")
+
+    step("engine settings: an administrator changes them, the node follows")
+    impact = api("POST", "/api/v1/admin/vpn/settings/preview", admin, {"params": param_list(NEW_PARAMS)})
+    check(not impact["unchanged"] and impact["affected_peers"] >= 1 and impact["affected_users"] >= 1 and impact["affected_engines"] >= 1,
+          f"the preview counts the affected connections ({impact['affected_peers']}) and customers ({impact['affected_users']})")
+    current = vpn_settings(admin)["settings"]
+    base = current["generation"] if current else 0
+    stale = api("PUT", "/api/v1/admin/vpn/settings", admin, {"params": param_list(NEW_PARAMS), "base_generation": base,
+                "confirm_affected_peers": impact["affected_peers"] + 1}, ok=(409,))
+    check(stale is not None and engine_in_sync(None) is not None, "a save with a wrong affected count is refused (409) and changes nothing")
+    saved_at = time.time()
+    generation, _ = save_settings(admin, NEW_PARAMS)
+    check(generation == base + 1, f"settings saved as generation {generation}")
+    e = wait("the node's engine to apply the new settings", lambda: engine_in_sync(generation), 120, 2)
+    check(e["applied_generation"] == generation and e["key_source"] == key_source,
+          f"the engine is in sync at generation {generation} ({time.time() - saved_at:.1f} s after the save)")
+    srv = inbound_server(inbound["id"])
+    check(srv["publicKey"] == server_pub and srv["jc"] == 5 and srv["jmin"] == 50 and srv["jmax"] == 90 and srv["s1"] == 24
+          and srv["s2"] == 36 and srv["h1"] == "1100" and srv["h4"] == "4400",
+          "3x-ui holds the new parameters with the same server key")
+    reported = {p["key"]: p["value"] for p in api("GET", f"/api/v1/admin/nodes/{node_id}", admin)["engine"]["params"]}
+    check(reported == reported_form(NEW_PARAMS), "the engine reports the new parameters to the Core")
+    check(save_settings(admin, NEW_PARAMS)[1]["unchanged"], "saving the same values again changes nothing")
+    check_revoked(lambda t: far("hello.txt", t), "the old configuration no longer passes traffic", stop_within=30)
+    wait("the e-mail asking the customer to download the configuration again",
+         lambda: "Download your RouteVPN configuration again" in mail_subjects(cust3_email), 60, 2)
+    check(True, "the affected customer was e-mailed")
+
+    step("engine settings: the configuration issued again works")
+    new_conf = device_config()
+    check(private_key_line(new_conf) == priv3 and "Jc = 5\n" in new_conf and "H1 = 1100\n" in new_conf and "H4 = 4400\n" in new_conf
+          and f"PublicKey = {server_pub}\n" in new_conf, "the new configuration: the same device key, the new parameters")
+    official_up(new_conf, view3["config"]["address"])
+    r = wait("HTTP through the new configuration", lambda: (lambda s: s if s.startswith("200 ") else None)(far("hello.txt")), 60, 2)
+    check(r == "200 6", "the new configuration works through the tunnel")
+    r = far("blob", 30)
+    check(r == f"200 {len(blob)}", f"2 MiB downloaded on the new configuration ({r})")
+    api("POST", f"/api/v1/admin/peers/{conn3}/revoke", admin)
+    wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn3}", cust3)["status"] == "revoked", 60)
+    sh("docker", "rm", "-f", OFFICIAL)
+    shutil.rmtree(conf_dir)
+
+    step("the Agent restarts on the new settings")
+    sh("docker", "restart", AGENT)
+    wait("the node to stay healthy", healthy, 60)
+    time.sleep(35)  # one monitor round: a restore would happen now
+    e = engine_in_sync(generation)
+    check(e is not None and inbound_server(inbound["id"])["publicKey"] == server_pub, "after a restart the engine is still in sync")
+
     step("logs")
     logs = agent_logs()
     tok = open(os.path.join(WORK, f"{NODE}.token")).read().strip()
-    check(tok not in logs and token not in logs and priv not in logs and priv2 not in logs,
-          "no panel token, enrolment token or private key in the Agent's logs")
+    check(tok not in logs and token not in logs and priv not in logs and priv2 not in logs
+          and priv3.split(" = ", 1)[1] not in logs and srv_private_key(inbound["id"]) not in logs,
+          "no panel token, enrolment token, device or server private key in the Agent's logs")
     errors = [l for l in logs.splitlines() if "level=ERROR" in l]
     check(not errors, f"no ERROR lines in the Agent's log ({len(errors)})")
     devices = [l for l in logs.splitlines() if "AmneziaWG device" in l]

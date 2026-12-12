@@ -91,8 +91,12 @@ store as sent is reported as a failure. `TestRealPanelEngineSettings`
 (`make test-xui`) writes a set with every 3.1 field and then a plain one to
 a real inbound with a client, and checks the stored values, the client,
 the key read back, and that the device logs no failure in the 25 s after
-the change. A tunnel through the changed engine is not part of that test
-(the end-to-end test does not cover engine settings yet).
+the change. The end-to-end test ([testing.md](testing.md#end-to-end-test),
+step 11) changes the settings through the Core and moves traffic with the
+official client on the configuration issued again; the old configuration
+stops passing traffic once the Agent has applied them. Those values leave
+out `S3`/`S4` = 0, as the Agent reports them (the Core's canonical form
+does the same).
 
 ## Clients
 
