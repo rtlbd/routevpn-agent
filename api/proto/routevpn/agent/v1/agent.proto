@@ -62,7 +62,42 @@ message ConnectResponse {
     EnsurePeer ensure_peer = 10;
     RevokePeer revoke_peer = 11;
     Reconcile reconcile = 12;
+    // Requires the capability "engine_settings.v1" (ADR-0035).
+    EnsureEngine ensure_engine = 13;
+    ExportEngineKey export_engine_key = 14;
   }
+}
+
+// EnsureEngine sets one engine's server key and client parameters, as the
+// Core holds them (ADR-0035). The Agent applies it idempotently: the
+// inbound gets this key and exactly these parameters (any parameter not
+// listed is blank or off), and afterwards EngineInfo reports exactly these
+// parameters and the matching public key. The Agent keeps the last applied
+// command on disk (mode 0600) and never generates obfuscation values or
+// server keys for the engine itself. A command whose settings_generation
+// is lower than one already applied is answered with the applied one and
+// not applied.
+message EnsureEngine {
+  string engine_id = 1;
+  // The server's X25519 private key (32 bytes), sealed to the Agent's
+  // sealing key (HeartbeatRequest.sealing_public_key) as a single-shot
+  // HPKE message (RFC 9180, enc || ciphertext): DHKEM(X25519,
+  // HKDF-SHA256), HKDF-SHA256, AES-256-GCM, info
+  // "routevpn engine key v1 core-to-agent" || 0x00 || node_id || 0x00 ||
+  // engine_id (UUID and engine ID as text).
+  bytes sealed_private_key = 2;
+  // Client-relevant parameters by configuration-file key, as in EngineInfo.
+  map<string, string> params = 3;
+  // The Core's settings generation (at least 1).
+  uint64 settings_generation = 4;
+}
+
+// ExportEngineKey asks for one engine's current server private key, once,
+// so that the Core can adopt it (ADR-0035).
+message ExportEngineKey {
+  string engine_id = 1;
+  // The Core's X25519 public key (32 bytes) to seal the answer to.
+  bytes recipient_public_key = 2;
 }
 
 // Peer is the desired state of one VPN peer on the node.
@@ -131,7 +166,22 @@ message CommandResult {
     EnsurePeerResult ensure_peer = 10;
     RevokePeerResult revoke_peer = 11;
     ReconcileResult reconcile = 12;
+    EnsureEngineResult ensure_engine = 13;
+    ExportEngineKeyResult export_engine_key = 14;
   }
+}
+
+message EnsureEngineResult {
+  // The settings generation the engine now runs.
+  uint64 settings_generation = 1;
+}
+
+message ExportEngineKeyResult {
+  // The engine's X25519 private key (32 bytes) sealed to
+  // ExportEngineKey.recipient_public_key: HPKE as in EnsureEngine, info
+  // "routevpn engine key v1 agent-to-core" || 0x00 || node_id || 0x00 ||
+  // engine_id.
+  bytes sealed_private_key = 1;
 }
 
 message EnsurePeerResult {
@@ -296,6 +346,11 @@ message HeartbeatRequest {
   // listen ports must be unique, and subnets must not overlap. An engine
   // missing from a heartbeat is withdrawn: it gets no new peers.
   repeated EngineInfo engines = 7;
+  // The Agent's X25519 sealing public key (32 bytes). The Agent generates
+  // the key pair once and keeps the private half on the node (mode 0600);
+  // the Core seals server private keys to it (EnsureEngine). Required with
+  // the capability "engine_settings.v1".
+  bytes sealing_public_key = 8;
 }
 
 // EngineInfo describes the VPN engine clients connect to.

@@ -10,7 +10,10 @@
 
 `make test-xui` includes `TestRealPanelCreateInbound`: `create-inbound`'s
 inbound on the real panel, a second run that changes nothing, and its
-refusals. `install.sh` itself is only linted (`make shellcheck`) in CI: its
+refusals; and `TestRealPanelEngineSettings`: the Core's key and parameters
+written to a real inbound ([3x-ui.md](3x-ui.md#engine-settings)). The
+sealing transport is checked against the Core's code by a vector the Core
+sealed (`internal/sealing`). `install.sh` itself is only linted (`make shellcheck`) in CI: its
 `--install-xui`, `--secure-panel`, `--inbound` and `--open-firewall` steps
 need a server with systemd. Try changes to them on a throwaway Ubuntu or
 Debian VM with the command from [install.md](install.md#one-command-setup-from-the-core),

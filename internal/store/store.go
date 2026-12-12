@@ -20,6 +20,7 @@ var (
 	bucketTombstones = []byte("tombstones")
 	bucketUsage      = []byte("usage")
 	bucketMeta       = []byte("meta")
+	bucketEngines    = []byte("engines")
 )
 
 // TombstoneRetention is how long a revoked peer's tombstone is kept. The
@@ -51,6 +52,16 @@ type Usage struct {
 	Reported bool `json:"reported"`
 }
 
+// EngineSettings is the last EnsureEngine applied to an engine (the
+// Core's ADR-0035), kept so that the inbound can be restored without the
+// Core. The server key stays sealed to the Agent's sealing key.
+type EngineSettings struct {
+	Generation uint64            `json:"gen"`
+	SealedKey  []byte            `json:"sealed_key"`
+	Params     map[string]string `json:"params"`
+	At         time.Time         `json:"at"`
+}
+
 // Store is safe for concurrent use.
 type Store struct{ db *bolt.DB }
 
@@ -65,7 +76,7 @@ func Open(path string, timeout time.Duration) (*Store, error) {
 		return nil, fmt.Errorf("store %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketApplied, bucketTombstones, bucketUsage, bucketMeta} {
+		for _, b := range [][]byte{bucketApplied, bucketTombstones, bucketUsage, bucketMeta, bucketEngines} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -330,4 +341,36 @@ func (s *Store) Meta(key string) (string, error) {
 // SetMeta writes a small string value.
 func (s *Store) SetMeta(key, value string) error {
 	return s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bucketMeta).Put([]byte(key), []byte(value)) })
+}
+
+// EngineSettings returns the settings last applied to an engine, or nil.
+func (s *Store) EngineSettings(engineID string) (*EngineSettings, error) {
+	var e *EngineSettings
+	err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		e, err = get[EngineSettings](tx, bucketEngines, engineID)
+		return err
+	})
+	return e, err
+}
+
+// SetEngineSettings records the settings applied to an engine.
+func (s *Store) SetEngineSettings(engineID string, e EngineSettings) error {
+	return s.db.Update(func(tx *bolt.Tx) error { return put(tx, bucketEngines, engineID, e) })
+}
+
+// AllEngineSettings returns the applied settings of every engine.
+func (s *Store) AllEngineSettings() (map[string]EngineSettings, error) {
+	out := map[string]EngineSettings{}
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketEngines).ForEach(func(k, v []byte) error {
+			var e EngineSettings
+			if err := json.Unmarshal(v, &e); err != nil {
+				return fmt.Errorf("store: engines/%s: %w", k, err)
+			}
+			out[string(k)] = e
+			return nil
+		})
+	})
+	return out, err
 }

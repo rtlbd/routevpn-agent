@@ -45,8 +45,13 @@ type fakePanel struct {
 	bulkCreates, bulkDels []int
 	bulkDelEmails         [][]string
 
-	// addedInbounds are the bodies of /panel/api/inbounds/add requests.
-	addedInbounds []map[string]any
+	// addedInbounds are the bodies of /panel/api/inbounds/add requests,
+	// updatedInbounds those of /panel/api/inbounds/update/:id.
+	addedInbounds   []map[string]any
+	updatedInbounds []map[string]any
+	// ignoreInboundUpdates makes inbound updates succeed without changing
+	// anything.
+	ignoreInboundUpdates bool
 
 	// xrayTemplate replaces defaultXrayTemplate when set.
 	xrayTemplate string
@@ -141,6 +146,28 @@ func (f *fakePanel) serve(w http.ResponseWriter, r *http.Request) {
 		f.reply(w, true, "", f.nodes)
 	case get && path == "/panel/api/inbounds/list":
 		f.reply(w, true, "", f.inbounds)
+	case get && strings.HasPrefix(path, "/panel/api/inbounds/get/"):
+		if in := f.inboundByID(strings.TrimPrefix(path, "/panel/api/inbounds/get/")); in != nil {
+			f.reply(w, true, "", in)
+			return
+		}
+		f.reply(w, false, "record not found", nil)
+	case post && strings.HasPrefix(path, "/panel/api/inbounds/update/"):
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			f.reply(w, false, "bad request", nil)
+			return
+		}
+		f.updatedInbounds = append(f.updatedInbounds, body)
+		in := f.inboundByID(strings.TrimPrefix(path, "/panel/api/inbounds/update/"))
+		if in == nil {
+			f.reply(w, false, "record not found", nil)
+			return
+		}
+		if !f.ignoreInboundUpdates {
+			f.updateInbound(in, body)
+		}
+		f.reply(w, true, "Inbound updated", in)
 	case post && path == "/panel/api/inbounds/add":
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -456,6 +483,39 @@ func awgInbound(id, port int, v4 string, v6 string) map[string]any {
 	return map[string]any{"id": id, "up": 0, "down": 0, "total": 0, "remark": fmt.Sprintf("awg-%d", port), "enable": true,
 		"expiryTime": 0, "listen": "", "port": port, "protocol": "amneziawg", "tag": fmt.Sprintf("inbound-%d", port),
 		"settings": map[string]any{"server": server, "clients": []any{}}, "sniffing": map[string]any{}}
+}
+
+func (f *fakePanel) inboundByID(id string) map[string]any {
+	n, err := strconv.Atoi(id)
+	if err != nil {
+		return nil
+	}
+	for _, in := range f.inbounds {
+		if v, ok := in["id"].(int); ok && v == n {
+			return in
+		}
+		if v, ok := in["id"].(float64); ok && int(v) == n {
+			return in
+		}
+	}
+	return nil
+}
+
+// updateInbound stores an update as v3.12.0 does: the stored clients and
+// enable flag stay, every other field comes from the body.
+func (f *fakePanel) updateInbound(in, body map[string]any) {
+	settings, _ := body["settings"].(map[string]any)
+	if s, ok := body["settings"].(string); ok {
+		_ = json.Unmarshal([]byte(s), &settings)
+	}
+	clients := in["settings"].(map[string]any)["clients"]
+	for k, v := range body {
+		if k != "id" && k != "enable" {
+			in[k] = v
+		}
+	}
+	settings["clients"] = clients
+	in["settings"] = settings
 }
 
 func serverOf(in map[string]any) map[string]any {

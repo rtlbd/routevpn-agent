@@ -190,7 +190,9 @@ the inbound the Core expects:
   UDP `PORT` on the host, it stops and changes nothing.
 - Otherwise it creates an enabled inbound named `routevpn`, IPv4 only,
   kernel mode off, no AmneziaWG 3.1 options, with random obfuscation
-  parameters within the Core's rules (Jc 3–10, Jmin 40–80, Jmax Jmin+10 to
+  parameters within the Core's rules (once the Core has settings of its
+  own, it replaces them and the key with its own,
+  [architecture.md](architecture.md#engine-settings)) (Jc 3–10, Jmin 40–80, Jmax Jmin+10 to
   Jmin+500, S1 and S2 15–150 with S1+56 ≠ S2, S3 = S4 = 0, H1–H4 four
   different random values from 5 to 2^31−1, no I1–I5). 3x-ui generates the
   server's keys. The inbound is read back and must be a usable engine.

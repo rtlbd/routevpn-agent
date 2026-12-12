@@ -213,6 +213,19 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 	return v, nil
 }
 
+// stringParams are the inbound's text parameters by configuration-file
+// key; blank means absent. The AmneziaWG 3.1 fields are reported like the
+// others: the Core decides whether they are used (ADR-0035).
+func stringParams(s *xui.AWGServer) map[string]string {
+	return map[string]string{
+		"H1": s.H1, "H2": s.H2, "H3": s.H3, "H4": s.H4,
+		"I1": s.I1, "I2": s.I2, "I3": s.I3, "I4": s.I4, "I5": s.I5,
+		"HeaderProtectionKey": s.HeaderProtectionKey, "ContentPaddingAddition": s.ContentPaddingAddition,
+		"RekeyAfterTime": s.RekeyAfterTime, "RekeyTimeout": s.RekeyTimeout, "RejectAfterTime": s.RejectAfterTime,
+		"KeepaliveTimeout": s.KeepaliveTimeout, "MaxHandshakeAttempts": s.MaxHandshakeAttempts,
+	}
+}
+
 // buildInfo checks one inbound and converts it; problem says why it cannot
 // be used.
 func buildInfo(id string, in xui.Inbound) (*Info, string) {
@@ -257,11 +270,6 @@ func buildInfo(id string, in xui.Inbound) (*Info, string) {
 		// host's private addresses (docs/3x-ui.md).
 		return nil, "it runs in kernel mode, where its traffic bypasses Xray's routing rules; turn kernel mode off"
 	}
-	if s.HeaderProtectionKey != "" || s.ContentPaddingAddition != "" || s.RekeyAfterTime != "" || s.RekeyTimeout != "" ||
-		s.RejectAfterTime != "" || s.KeepaliveTimeout != "" || s.MaxHandshakeAttempts != "" || s.RandomTrailers || s.DisableCookies {
-		return nil, "it uses AmneziaWG 3.1 options (header protection, content padding, timing ranges, random trailers or disable cookies); " +
-			"clear them: the official clients' support for them is not verified"
-	}
 	raw := map[string]string{
 		"Jc": strconv.FormatInt(s.Jc, 10), "Jmin": strconv.FormatInt(s.Jmin, 10), "Jmax": strconv.FormatInt(s.Jmax, 10),
 		"S1": strconv.FormatInt(s.S1, 10), "S2": strconv.FormatInt(s.S2, 10),
@@ -274,9 +282,14 @@ func buildInfo(id string, in xui.Inbound) (*Info, string) {
 	if s.S4 != 0 {
 		raw["S4"] = strconv.FormatInt(s.S4, 10)
 	}
-	for k, val := range map[string]string{"H1": s.H1, "H2": s.H2, "H3": s.H3, "H4": s.H4, "I1": s.I1, "I2": s.I2, "I3": s.I3, "I4": s.I4, "I5": s.I5} {
+	for k, val := range stringParams(s) {
 		if val != "" {
 			raw[k] = val
+		}
+	}
+	for k, on := range map[string]bool{"RandomTrailers": s.RandomTrailers, "DisableCookies": s.DisableCookies} {
+		if on {
+			raw[k] = "on"
 		}
 	}
 	for _, k := range []string{"Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4"} {
