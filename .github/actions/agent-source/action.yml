@@ -1,9 +1,10 @@
 # Hands this repository's files to the calling job. routevpn-core's
 # agent-e2e workflow runs `uses: rtlbd/routevpn-agent/.github/actions/agent-source@<ref>`:
-# GitHub downloads this repository at that ref to run the action, which only
-# needs this repository's Settings → Actions → General → Access set to
-# "Accessible from repositories owned by rtlbd" (no key or token). The
-# download is the tracked tree without .git.
+# GitHub downloads this repository at that ref to run the action, with no
+# key or token. While this repository is public that needs no setting; if it
+# is made private again, its Settings → Actions → General → Access must be
+# "Accessible from repositories owned by rtlbd". The download is the tracked
+# tree without .git.
 name: routevpn-agent source
 description: Copy routevpn-agent's files into the caller's workspace
 inputs:

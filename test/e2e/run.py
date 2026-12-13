@@ -72,6 +72,8 @@ NODE_IP, CLIENT_IP, SINK_IP, OFFICIAL_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
 AGENT_UID = 64917  # the Agent's user in the test: unused on the host
+# The Agent's configuration and state directories: that user's alone (0700).
+AGENT_DIRS = (os.path.join(WORK, "agent"), os.path.join(WORK, "agent-state"))
 
 results = []
 
@@ -92,6 +94,20 @@ def sh(*args, input=None, check_rc=True, cwd=None):
     if check_rc and r.returncode != 0:
         raise RuntimeError(f"{' '.join(args[:4])}...: {(r.stderr or r.stdout).strip()[-400:]}")
     return r.stdout
+
+
+def as_root(*cmd):
+    """Runs cmd as root in a container that has the work directory at the
+    same path as here, so cmd names files as the test does.
+
+    The test's caller need not be root on the host (a CI runner's user is
+    not), and the Agent's directories are its uid's alone (AGENT_DIRS):
+    handing them over, changing them afterwards and removing them take
+    root. A container's root can do that on a bind mount, for any caller
+    who may use Docker. The curl image is at hand and has the tools
+    (busybox); the container needs no network.
+    """
+    sh("docker", "run", "--rm", "-u", "0", "--network", "none", "-v", f"{WORK}:{WORK}", "--entrypoint", cmd[0], CURL, *cmd[1:])
 
 
 def wait(what, fn, timeout=90, every=1.0):
@@ -431,8 +447,7 @@ def main():
     step("Agent: check, enrol, run")
     # Laid out as docs/install.md#docker: the configuration read-only, the
     # state in its own volume at the default STATE_DIR.
-    cfgdir = os.path.join(WORK, "agent")
-    statedir = os.path.join(WORK, "agent-state")
+    cfgdir, statedir = AGENT_DIRS
     # Secrets stay readable by the Agent's user only (a dedicated, unused
     # uid, not a shared one like nobody).
     old = os.umask(0o077)
@@ -454,10 +469,9 @@ def main():
         f.write(token + "\n")
     os.umask(old)
     # The Agent runs unprivileged, as under systemd (User=routevpn-agent).
-    for top in (cfgdir, statedir):
-        for root, dirs, files in os.walk(top):
-            for x in [root] + [os.path.join(root, y) for y in files]:
-                os.chown(x, AGENT_UID, AGENT_UID)
+    # From here on the two directories are closed to a caller who is not
+    # root: what the test still does in them goes through as_root.
+    as_root("chown", "-R", f"{AGENT_UID}:{AGENT_UID}", cfgdir, statedir)
     volumes = ["-v", f"{cfgdir}:/etc/routevpn-agent:ro", "-v", f"{statedir}:/var/lib/routevpn-agent"]
     run = ["docker", "run", "--rm", "-u", f"{AGENT_UID}:{AGENT_UID}", "--network", f"container:{NODE}", "--cap-drop", "ALL",
            *volumes, AGENT_IMAGE]
@@ -468,7 +482,7 @@ def main():
     out = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/etc/routevpn-agent/token"],
                          capture_output=True, text=True)
     check(out.returncode == 0 and node_id in out.stdout, f"enrolled as node {node_id}")
-    os.remove(os.path.join(cfgdir, "token"))
+    as_root("rm", os.path.join(cfgdir, "token"))
     again = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/dev/null"], capture_output=True, text=True)
     check(again.returncode != 0 and "already enrolled" in again.stderr, "a second enrolment is refused without --force")
     sh("docker", "rm", "-f", AGENT, check_rc=False)
@@ -833,3 +847,8 @@ if __name__ == "__main__":
                 subprocess.run(["docker", "rm", "-f", c], capture_output=True)
             for n in (NET, FAR):
                 subprocess.run(["docker", "network", "rm", n], capture_output=True)
+        # run.sh removes the work directory next, as the caller, who cannot
+        # remove the Agent's directories (as_root). They go with E2E_KEEP=1
+        # too, like the rest of the work directory.
+        if any(os.path.lexists(d) for d in AGENT_DIRS):
+            as_root("rm", "-rf", *AGENT_DIRS)

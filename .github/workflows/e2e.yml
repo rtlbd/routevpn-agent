@@ -5,12 +5,13 @@
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["ubuntu-latest"] (GitHub-hosted), like routevpn-core's CI.
 #
-# The Core is a private repository. It is read without any key or token:
-# routevpn-core's core-source action copies its files here, and GitHub
-# downloads that repository to run the action. That needs routevpn-core's
-# Settings → Actions → General → Access set to "Accessible from repositories
-# owned by rtlbd" (docs/testing.md#ci). The Core ref is fixed in `uses:`
-# below (GitHub does not expand expressions there).
+# The Core is read without any key or token: routevpn-core's core-source
+# action copies its files here, and GitHub downloads that repository to run
+# the action. Both repositories are public, so that needs no setting; if
+# routevpn-core is made private again, its Settings → Actions → General →
+# Access must be "Accessible from repositories owned by rtlbd"
+# (docs/testing.md#ci). The Core ref is fixed in `uses:` below (GitHub does
+# not expand expressions there).
 
 name: e2e
 
