@@ -13,6 +13,7 @@ import (
 
 	agentv1 "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1"
 	"github.com/rtlbd/routevpn-agent/internal/engine"
+	"github.com/rtlbd/routevpn-agent/internal/sealing"
 	"github.com/rtlbd/routevpn-agent/internal/store"
 )
 
@@ -25,6 +26,10 @@ type Engine interface {
 	Apply(ctx context.Context, v *engine.View, ensure []engine.Peer, remove []string) (*engine.Outcome, error)
 	Clients(ctx context.Context) (map[string]*engine.Current, map[string]string, error)
 	Handshakes(ctx context.Context, v *engine.View) ([]engine.Handshake, map[int]engine.DeviceEvent, error)
+	// SetEngine and PrivateKey serve the Core-managed engine settings
+	// (engines.go).
+	SetEngine(ctx context.Context, e *engine.Info, private []byte, params map[string]string) error
+	PrivateKey(ctx context.Context, e *engine.Info) ([]byte, error)
 }
 
 // replayTTL is how long a result is kept for a repeated command_id.
@@ -52,6 +57,16 @@ type processor struct {
 	// flush reports current usage; it runs (with mu held) before a command
 	// that can remove or re-create clients, whose counters would be lost.
 	flush func(context.Context)
+
+	// seal and nodeID open and seal engine server keys (engines.go); nil
+	// and "" leave the engine commands refused.
+	seal   *sealing.Key
+	nodeID string
+	// onEngineChange runs (with mu held) after an engine's settings
+	// changed, so the next heartbeat reports them.
+	onEngineChange func(context.Context)
+	// restoreFailed is when restoring an engine last failed.
+	restoreFailed map[string]time.Time
 }
 
 func (p *processor) flushUsage(ctx context.Context) {
@@ -154,6 +169,10 @@ func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now
 		return p.revoke(ctx, id, c.RevokePeer, now)
 	case *agentv1.ConnectResponse_Reconcile:
 		return p.reconcile(ctx, id, view, c.Reconcile)
+	case *agentv1.ConnectResponse_EnsureEngine:
+		return p.ensureEngine(ctx, id, view, c.EnsureEngine, now)
+	case *agentv1.ConnectResponse_ExportEngineKey:
+		return p.exportEngineKey(ctx, id, view, c.ExportEngineKey)
 	}
 	return &agentv1.CommandResult{CommandId: id, Status: agentv1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, Message: "unknown command"}
 }
@@ -175,6 +194,8 @@ func precheck(cmd *agentv1.ConnectResponse) error {
 		if c.RevokePeer.GetGeneration() == 0 {
 			return fmt.Errorf("%w: generation must be at least 1", engine.ErrInvalid)
 		}
+	case *agentv1.ConnectResponse_EnsureEngine, *agentv1.ConnectResponse_ExportEngineKey:
+		return precheckEngine(cmd)
 	}
 	return nil
 }

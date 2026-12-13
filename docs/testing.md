@@ -10,7 +10,10 @@
 
 `make test-xui` includes `TestRealPanelCreateInbound`: `create-inbound`'s
 inbound on the real panel, a second run that changes nothing, and its
-refusals. `install.sh` itself is only linted (`make shellcheck`) in CI: its
+refusals; and `TestRealPanelEngineSettings`: the Core's key and parameters
+written to a real inbound ([3x-ui.md](3x-ui.md#engine-settings)). The
+sealing transport is checked against the Core's code by a vector the Core
+sealed (`internal/sealing`). `install.sh` itself is only linted (`make shellcheck`) in CI: its
 `--install-xui`, `--secure-panel`, `--inbound` and `--open-firewall` steps
 need a server with systemd. Try changes to them on a throwaway Ubuntu or
 Debian VM with the command from [install.md](install.md#one-command-setup-from-the-core),
@@ -35,7 +38,12 @@ checks, with nothing mocked:
 
 1. `routevpn-agent check` and enrolment with a token from the admin API; a
    second enrolment is refused;
-2. the node becomes healthy and the Core holds the reported engine;
+2. the node becomes healthy and the Core holds the reported engine; the
+   Core takes the engine's server key over (the Core's ADR-0035): without
+   saved settings the Agent exports the node's own key (`adopted`), with
+   settings (a stack an earlier run used) the Core generates one and the
+   Agent puts it into 3x-ui with the settings (`generated`); either way
+   the engine is `in_sync` and reports the test's parameters;
 3. a verified customer with a subscription connects a device; the Agent
    creates exactly that client;
 4. handshake and data through the tunnel (a 2 MiB download), the session
@@ -58,8 +66,19 @@ checks, with nothing mocked:
    after the change's session reset;
 10. revoking the connection (as an administrator) removes the client and the
    tunnel stops passing traffic (within 10 s, still closed after 20 s);
-11. the Agent's log holds no token or key, no error and no AmneziaWG
-    device failure.
+11. engine settings: a device registered without a public key (the Core
+    keeps its key, the Core's ADR-0034) gets its complete configuration
+    from the Core and moves data through the official client; an
+    administrator previews new settings (the affected connection and
+    customer counted), a save with a wrong count is refused (409), the save
+    is the next generation; the Agent applies it (`in_sync` at that
+    generation, the same server key, the new values in 3x-ui and in its
+    report); saving the same values again changes nothing; the old
+    configuration stops passing traffic; the customer is e-mailed; the
+    configuration issued again (same device key, new values) moves 2 MiB;
+    after an Agent restart the engine is still in sync;
+12. the Agent's log holds no token or key (the device and server private
+    keys included), no error and no AmneziaWG device failure.
 
 **The official client** (`test/awg/image.sh`) is built from the upstream
 sources at pinned commits: amneziawg-go v3.1.20261116 and amneziawg-tools

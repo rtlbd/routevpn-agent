@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -40,6 +41,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/engine"
 	"github.com/rtlbd/routevpn-agent/internal/gateway"
 	"github.com/rtlbd/routevpn-agent/internal/identity"
+	"github.com/rtlbd/routevpn-agent/internal/sealing"
 	"github.com/rtlbd/routevpn-agent/internal/store"
 	"github.com/rtlbd/routevpn-agent/internal/sysinfo"
 	"github.com/rtlbd/routevpn-agent/internal/xui"
@@ -437,6 +439,12 @@ func statusCmd(args []string) error {
 	if cert, err := identity.Load(cfg.StateDir); err == nil {
 		fmt.Printf("Certificate: valid until %s\n", cert.Leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
+	// Only whether the file exists: the key itself is never shown.
+	if _, err := os.Stat(filepath.Join(cfg.StateDir, sealing.File)); err == nil {
+		fmt.Println("Sealing key: present (the Core manages the engines' keys and settings)")
+	} else {
+		fmt.Println("Sealing key: none yet (created when the Agent runs)")
+	}
 	if client, err := panelClient(cfg); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -480,13 +488,22 @@ func run(args []string) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
+	// After the store: its lock keeps a second Agent from creating
+	// another sealing key at the same time.
+	seal, created, err := sealing.LoadOrCreate(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	if created {
+		log.Info("sealing key created", slog.String("file", cfg.StateDir+"/"+sealing.File))
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	log.Info("routevpn-agent starting", slog.String("version", version), slog.String("node_id", node.NodeID),
 		slog.String("core", cfg.CoreAddr), slog.String("panel", cfg.XUIURL))
 	a := agent.New(agent.Options{
-		Config: cfg, Node: node, Identity: id, Roots: roots, Store: st,
+		Config: cfg, Node: node, Identity: id, Roots: roots, Store: st, Sealing: seal,
 		Engine: engine.NewXUI(client, cfg.Engines), Sampler: sysinfo.New(), Log: log, Version: version,
 		Dial: func() (*gateway.Conn, error) {
 			return gateway.Dial(cfg.CoreAddr, identity.TLSConfig(roots, cfg.CoreServerName, id))

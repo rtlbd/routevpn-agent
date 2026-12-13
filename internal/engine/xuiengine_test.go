@@ -380,15 +380,14 @@ func TestBuildInfoRejections(t *testing.T) {
 		"v6 host bits":        {func(in, s map[string]any) { s["ipv6Subnet"] = "fd86::1/120" }, "fd86::1/120 has host bits set; use fd86::/120"},
 		"external interface":  {func(in, s map[string]any) { s["externalInterface"] = "eth0" }, "externalInterface / ipv6ExternalInterface must be blank"},
 		"v6 external":         {func(in, s map[string]any) { s["ipv6ExternalInterface"] = "eth0" }, "must be blank"},
-		"header protection":   {func(in, s map[string]any) { s["headerProtectionKey"] = "k" }, "AmneziaWG 3.1 options"},
-		"content padding":     {func(in, s map[string]any) { s["contentPaddingAddition"] = "16" }, "AmneziaWG 3.1 options"},
-		"rekey after":         {func(in, s map[string]any) { s["rekeyAfterTime"] = "120-180" }, "AmneziaWG 3.1 options"},
-		"rekey timeout":       {func(in, s map[string]any) { s["rekeyTimeout"] = "5" }, "AmneziaWG 3.1 options"},
-		"reject after":        {func(in, s map[string]any) { s["rejectAfterTime"] = "180" }, "AmneziaWG 3.1 options"},
-		"keepalive timeout":   {func(in, s map[string]any) { s["keepaliveTimeout"] = "10" }, "AmneziaWG 3.1 options"},
-		"max handshakes":      {func(in, s map[string]any) { s["maxHandshakeAttempts"] = "3" }, "AmneziaWG 3.1 options"},
-		"random trailers":     {func(in, s map[string]any) { s["randomTrailers"] = true }, "AmneziaWG 3.1 options"},
-		"disable cookies":     {func(in, s map[string]any) { s["disableCookies"] = true }, "AmneziaWG 3.1 options"},
+		"header protection":   {func(in, s map[string]any) { s["headerProtectionKey"] = "k" }, "HeaderProtectionKey must be a base64 32-byte key"},
+		"hpk small paddings":  {func(in, s map[string]any) { s["headerProtectionKey"] = testHPK() }, "S1, S2, S3 and S4 of at least 12"},
+		"content padding":     {func(in, s map[string]any) { s["contentPaddingAddition"] = "x" }, "ContentPaddingAddition must be"},
+		"rekey after":         {func(in, s map[string]any) { s["rekeyAfterTime"] = "120-180" }, "largest RekeyAfterTime (180)"},
+		"rekey timeout":       {func(in, s map[string]any) { s["rekeyTimeout"] = "0" }, "RekeyTimeout must be"},
+		"reject after":        {func(in, s map[string]any) { s["rejectAfterTime"] = "100" }, "smallest RejectAfterTime (100)"},
+		"keepalive timeout":   {func(in, s map[string]any) { s["keepaliveTimeout"] = "0-5" }, "KeepaliveTimeout must be"},
+		"max handshakes":      {func(in, s map[string]any) { s["maxHandshakeAttempts"] = "0" }, "MaxHandshakeAttempts must be"},
 		"jc negative":         {func(in, s map[string]any) { s["jc"] = -1 }, "parameter Jc is negative"},
 		"s4 negative":         {func(in, s map[string]any) { s["s4"] = -3 }, "parameter S4 is negative"},
 		"jmin above jmax":     {func(in, s map[string]any) { s["jmin"], s["jmax"] = 100, 50 }, "not accepted by the Core: parameter Jmin must not exceed Jmax"},
@@ -441,6 +440,21 @@ func TestBuildInfoAccepts(t *testing.T) {
 		"signatures": {func(s map[string]any) { s["i1"], s["i3"] = "<r 16>", "<b 0x01><t>" }, func(e *Info) bool {
 			_, i2 := e.Params["I2"]
 			return e.Params["I1"] == "<r 16>" && e.Params["I3"] == "<b 0x01><t>" && !i2 && len(e.Params) == 11
+		}},
+		"AmneziaWG 3.1": {func(s map[string]any) {
+			s["s1"], s["s2"], s["s3"], s["s4"] = 20, 30, 40, 16
+			s["headerProtectionKey"], s["contentPaddingAddition"] = testHPK(), "12-40"
+			s["rekeyAfterTime"], s["rekeyTimeout"], s["rejectAfterTime"] = "110-130", "4-6", "170-220"
+			s["keepaliveTimeout"], s["maxHandshakeAttempts"] = "9-14", "18"
+			s["randomTrailers"], s["disableCookies"] = true, true
+		}, func(e *Info) bool {
+			return len(e.Params) == 20 && e.Params["HeaderProtectionKey"] == testHPK() && e.Params["RandomTrailers"] == "on" &&
+				e.Params["DisableCookies"] == "on" && e.Params["RekeyTimeout"] == "4-6" && e.Params["MaxHandshakeAttempts"] == "18"
+		}},
+		"switches off omitted": {func(s map[string]any) { s["randomTrailers"], s["disableCookies"] = false, false }, func(e *Info) bool {
+			_, rt := e.Params["RandomTrailers"]
+			_, dc := e.Params["DisableCookies"]
+			return !rt && !dc
 		}},
 		"listen and remark ignored": {func(s map[string]any) {}, func(e *Info) bool { return e.Tag == "inbound-51820" }},
 	}

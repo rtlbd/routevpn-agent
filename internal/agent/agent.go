@@ -26,6 +26,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/engine"
 	"github.com/rtlbd/routevpn-agent/internal/gateway"
 	"github.com/rtlbd/routevpn-agent/internal/identity"
+	"github.com/rtlbd/routevpn-agent/internal/sealing"
 	"github.com/rtlbd/routevpn-agent/internal/store"
 	"github.com/rtlbd/routevpn-agent/internal/sysinfo"
 )
@@ -43,10 +44,14 @@ type Options struct {
 	Identity *identity.Identity
 	Roots    *x509.CertPool
 	Store    *store.Store
-	Engine   Engine
-	Sampler  *sysinfo.Sampler
-	Log      *slog.Logger
-	Version  string
+	// Sealing is the Agent's sealing key (the Core's ADR-0035). With it
+	// the Agent advertises engine_settings.v1; nil leaves the engines
+	// unmanaged.
+	Sealing *sealing.Key
+	Engine  Engine
+	Sampler *sysinfo.Sampler
+	Log     *slog.Logger
+	Version string
 	// Dial connects to the gateway (tests replace it).
 	Dial func() (*gateway.Conn, error)
 	Now  func() time.Time
@@ -89,6 +94,10 @@ func New(o Options) *Agent {
 	a := &Agent{o: o, log: o.Log, now: o.Now, sleep: sleep, interval: 15 * time.Second}
 	a.proc = newProcessor(o.Engine, o.Store, o.Log, a.coreNow)
 	a.proc.flush = a.reportUsageLocked
+	if o.Sealing != nil && o.Node != nil {
+		a.proc.seal, a.proc.nodeID = o.Sealing, o.Node.NodeID
+	}
+	a.proc.onEngineChange = func(ctx context.Context) { a.refreshView(ctx) }
 	return a
 }
 
@@ -213,8 +222,12 @@ func (a *Agent) trySend(ctx context.Context, msg *agentv1.ConnectRequest) bool {
 // capabilities are fixed: this Agent always honours Peer.engine_id. They
 // must not depend on the panel's current state: the Core leaves the peers
 // of non-default engines out of a reconciliation for an Agent without
-// engines.v1, and the Agent would then remove them.
+// engines.v1, and the Agent would then remove them. engine_settings.v1
+// depends only on the sealing key, which is loaded at start.
 func (a *Agent) capabilities(*engine.View) []string {
+	if a.proc.seal != nil {
+		return []string{CapPeers, CapEngines, CapEngineSettings}
+	}
 	return []string{CapPeers, CapEngines}
 }
 
@@ -267,6 +280,10 @@ func printable(s string) string {
 func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 	v, err := a.currentView()
 	req := &agentv1.HeartbeatRequest{AgentVersion: a.o.Version, Capabilities: a.capabilities(v)}
+	if a.proc.seal != nil {
+		// Required with engine_settings.v1: the Core seals server keys to it.
+		req.SealingPublicKey = a.proc.seal.Public()
+	}
 	var down []string
 	if err == nil && v != nil {
 		down = a.devicesDown(v)
@@ -564,6 +581,8 @@ func (a *Agent) monitorLoop(ctx context.Context, _ *gateway.Conn) {
 		if v == nil || v.Fatal != "" {
 			continue
 		}
+		// An engine changed by hand gets the Core's settings back.
+		a.proc.restoreEngines(ctx, v)
 		a.mu.Lock()
 		restarted, start := a.observeRestart(v)
 		if restarted || a.counterEpoch == "" {

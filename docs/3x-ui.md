@@ -59,10 +59,44 @@ its traffic is then routed by the host and bypasses Xray's routing rules,
 which keep VPN clients away from the panel and private addresses), its
 server key is invalid, its IPv4 subnet is not /8–/30 or has
 host bits set, its IPv6 subnet is not /64–/120, it uses an external
-interface, it uses an AmneziaWG 3.1 option (header protection, content
-padding, timing ranges, random trailers, disable cookies — official
-clients' support is not verified), its obfuscation parameters break the
-Core's rules, or its subnets overlap another engine's.
+interface, its parameters break the Core's rules (the AmneziaWG 3.1
+options — header protection, content padding, timing ranges, random
+trailers, disable cookies — are reported like the others, and checked by
+the same rules as the Core's), or its subnets overlap another engine's.
+
+## Engine settings
+
+The Core sets each engine's server key and parameters
+([architecture.md](architecture.md#engine-settings)). What the Agent
+relies on, from v3.12.0's source (`internal/web/service/inbound.go`,
+`inbound_amneziawg.go`):
+
+- `/panel/api/inbounds/get/:id` returns the whole inbound, the server's
+  `privateKey` included; `/panel/api/inbounds/update/:id` takes a whole
+  inbound back. The update keeps the stored clients and enable flag
+  whatever the body says, and takes the other fields from the body, so the
+  Agent sends back what it read with only the server fields changed.
+- With `privateKey` set, the panel keeps the `publicKey` it is sent (it
+  derives one only when that is empty), so the Agent sends both.
+- Blank `h1`–`h4` fall back to the engine defaults, blank `i1`–`i5` and
+  3.1 fields are off; the panel validates the set as the Core does.
+- After saving, the panel reconfigures the running device in place
+  (`amneziawgnet`: amneziawg-go's `IpcSet` with the keys and every
+  obfuscation field; no new "started embedded interface" line). Clients
+  with the old key or parameters stop working from then on: they need the
+  configuration the Core issues for the new settings.
+
+The Agent reads the inbound back after the update; a set the panel did not
+store as sent is reported as a failure. `TestRealPanelEngineSettings`
+(`make test-xui`) writes a set with every 3.1 field and then a plain one to
+a real inbound with a client, and checks the stored values, the client,
+the key read back, and that the device logs no failure in the 25 s after
+the change. The end-to-end test ([testing.md](testing.md#end-to-end-test),
+step 11) changes the settings through the Core and moves traffic with the
+official client on the configuration issued again; the old configuration
+stops passing traffic once the Agent has applied them. Those values leave
+out `S3`/`S4` = 0, as the Agent reports them (the Core's canonical form
+does the same).
 
 ## Clients
 

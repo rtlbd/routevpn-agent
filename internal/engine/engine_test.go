@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -17,6 +18,16 @@ func testKey(n int) []byte {
 	k := bytes.Repeat([]byte{0xa5}, 32)
 	k[0], k[1], k[2] = byte(n), byte(n>>8), byte(n>>16)
 	return k
+}
+
+// testHPK is a header protection key built at run time (no key material
+// in the sources).
+func testHPK() string {
+	k := make([]byte, 32)
+	for i := range k {
+		k[i] = byte(i + 1)
+	}
+	return base64.StdEncoding.EncodeToString(k)
 }
 
 func mustPeer(t *testing.T, n int, engineID string, ips ...string) Peer {

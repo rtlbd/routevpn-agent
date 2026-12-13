@@ -33,6 +33,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/agent"
 	"github.com/rtlbd/routevpn-agent/internal/config"
 	"github.com/rtlbd/routevpn-agent/internal/identity"
+	"github.com/rtlbd/routevpn-agent/internal/sealing"
 )
 
 const (
@@ -468,8 +469,16 @@ func TestStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	out = capture(t, "", func() { err = statusCmd([]string{"--config", f.cfg}) })
-	if err != nil || !strings.Contains(out, "Node:        "+testNodeID) || !strings.Contains(out, "Certificate: valid until") {
+	if err != nil || !strings.Contains(out, "Node:        "+testNodeID) || !strings.Contains(out, "Certificate: valid until") ||
+		!strings.Contains(out, "Sealing key: none yet") {
 		t.Errorf("status: %v %q", err, out)
+	}
+	if _, _, err := sealing.LoadOrCreate(f.state); err != nil {
+		t.Fatal(err)
+	}
+	out = capture(t, "", func() { err = statusCmd([]string{"--config", f.cfg}) })
+	if err != nil || !strings.Contains(out, "Sealing key: present") {
+		t.Errorf("status with a sealing key: %v %q", err, out)
 	}
 }
 

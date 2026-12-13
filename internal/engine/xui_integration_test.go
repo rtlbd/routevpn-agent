@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -559,5 +560,110 @@ func TestRealPanelCreateInbound(t *testing.T) {
 	}
 	if after, err = p.c.Inbounds(ctx); err != nil || len(after) != len(list) {
 		t.Fatalf("a refusal changed the panel: %d inbounds, then %d (%v)", len(list), len(after), err)
+	}
+}
+
+// TestRealPanelEngineSettings: the Core's key and parameters (its
+// ADR-0035) written to a real inbound: every AmneziaWG 3.1 field, then a
+// plain set that must clear them, the inbound's client kept throughout, the
+// key read back for export, and no device failure after the change (3x-ui
+// reconfigures the running device in place).
+func TestRealPanelEngineSettings(t *testing.T) {
+	p := newPanel(t)
+	ctx := context.Background()
+	id := p.inbound(51940, "10.95.0.0/24", "")
+	x := NewXUI(p.c, map[string]int{"default": 51940})
+	v, err := x.Inspect(ctx)
+	if err != nil || len(v.Engines) != 1 {
+		t.Fatalf("inspect: %v %v", v, err)
+	}
+	a := peer(t, "default", 1, "10.95.0.2/32")
+	if _, err := x.Ensure(ctx, v, a); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = x.Remove(ctx, a.ID) }()
+
+	// The panel's own key, as an export reads it.
+	e := v.Engines[DefaultID]
+	old, err := x.PrivateKey(ctx, e)
+	if err != nil || len(old) != 32 {
+		t.Fatalf("private key: %v", err)
+	}
+	if pub, _ := PublicKey(old); !bytes.Equal(pub, e.PublicKey) {
+		t.Fatal("the read key is not the engine's")
+	}
+
+	apply := func(private []byte, params map[string]string) *Info {
+		t.Helper()
+		v, err := x.Inspect(ctx)
+		if err != nil || v.Engines[DefaultID] == nil {
+			t.Fatalf("inspect: %+v %v", v, err)
+		}
+		params, err = CheckParams(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := x.SetEngine(ctx, v.Engines[DefaultID], private, params); err != nil {
+			t.Fatal(err)
+		}
+		v, err = x.Inspect(ctx)
+		if err != nil || v.Engines[DefaultID] == nil {
+			t.Fatalf("inspect after: %+v %v", v, err)
+		}
+		pub, _ := PublicKey(private)
+		got := v.Engines[DefaultID]
+		if !Runs(got, pub, params) {
+			t.Fatalf("engine runs %v, want %v", got.Params, params)
+		}
+		managed, _, err := x.Clients(ctx)
+		if err != nil || managed[a.ID] == nil || !SameIPs(managed[a.ID].IPs, a.AllowedIPs) {
+			t.Fatalf("the client was not kept: %+v %v", managed, err)
+		}
+		if k, err := x.PrivateKey(ctx, got); err != nil || !bytes.Equal(k, private) {
+			t.Fatalf("read back: %v", err)
+		}
+		return got
+	}
+
+	hpk := key(t)
+	hpk[0] |= 1 // never all zeros
+	full := map[string]string{"Jc": "5", "Jmin": "50", "Jmax": "900", "S1": "30", "S2": "40", "S3": "50", "S4": "16",
+		"H1": "100-200", "H2": "300", "H3": "400-500", "H4": "600", "I1": "<r 16>",
+		"HeaderProtectionKey": base64.StdEncoding.EncodeToString(hpk), "ContentPaddingAddition": "12-40",
+		"RekeyAfterTime": "110-130", "RekeyTimeout": "4-6", "RejectAfterTime": "170-220",
+		"KeepaliveTimeout": "9-14", "MaxHandshakeAttempts": "18", "RandomTrailers": "on", "DisableCookies": "on"}
+	apply(key(t), full)
+	plain := map[string]string{"Jc": "3", "Jmin": "40", "Jmax": "70", "S1": "15", "S2": "35"}
+	apply(key(t), plain)
+
+	// The device takes the new settings: 3x-ui's AmneziaWG job (every
+	// 10 s) logs no failure for the inbound in the 25 s after the change,
+	// and the device runs.
+	before := map[int]DeviceEvent{}
+	if _, devices, err := x.Handshakes(ctx, v); err == nil {
+		before = devices
+	}
+	changed := time.Now()
+	apply(key(t), plain)
+	var last DeviceEvent
+	for time.Since(changed) < 25*time.Second {
+		_, devices, err := x.Handshakes(ctx, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d, ok := devices[id]; ok {
+			if d.Failed && d.Line != before[id].Line {
+				t.Fatalf("device failed after the change: %+v", d)
+			}
+			last = d
+		}
+		time.Sleep(time.Second)
+	}
+	t.Logf("device after the change: %q (before: %q)", last.Line, before[id].Line)
+
+	// Equal settings are not written again: SetEngine is only called when
+	// Runs is false, and Runs is true now.
+	if v, err := x.Inspect(ctx); err != nil || !Runs(v.Engines[DefaultID], v.Engines[DefaultID].PublicKey, plain) {
+		t.Fatalf("%v", err)
 	}
 }

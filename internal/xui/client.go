@@ -432,6 +432,21 @@ func (c *Client) Inbounds(ctx context.Context) ([]Inbound, error) {
 	return out, c.do(ctx, http.MethodGet, "/panel/api/inbounds/list", nil, nil, &out)
 }
 
+// InboundRaw returns one inbound exactly as the panel sends it, so that an
+// update can send every field back unchanged.
+func (c *Client) InboundRaw(ctx context.Context, id int) (json.RawMessage, error) {
+	var out json.RawMessage
+	return out, c.do(ctx, http.MethodGet, "/panel/api/inbounds/get/"+strconv.Itoa(id), nil, nil, &out)
+}
+
+// UpdateInboundRaw saves an inbound (/panel/api/inbounds/update/:id). The
+// body is a whole inbound as InboundRaw returned it, changed where needed:
+// v3.12.0 keeps the stored clients and enable flag whatever the body says,
+// and takes every other inbound field from the body.
+func (c *Client) UpdateInboundRaw(ctx context.Context, id int, body json.RawMessage) error {
+	return c.do(ctx, http.MethodPost, "/panel/api/inbounds/update/"+strconv.Itoa(id), body, nil, nil)
+}
+
 // Traffic is a client's persistent traffic record (bytes). Up is what the
 // client sent, Down what it received.
 type Traffic struct {

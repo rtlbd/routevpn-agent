@@ -3,8 +3,10 @@ package agent
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"path/filepath"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/rtlbd/routevpn-agent/internal/config"
 	"github.com/rtlbd/routevpn-agent/internal/engine"
 	"github.com/rtlbd/routevpn-agent/internal/identity"
+	"github.com/rtlbd/routevpn-agent/internal/sealing"
 	"github.com/rtlbd/routevpn-agent/internal/store"
 	"github.com/rtlbd/routevpn-agent/internal/sysinfo"
 )
@@ -136,12 +139,31 @@ type fakeEngine struct {
 	clients    func() (map[string]*engine.Current, error)
 	handshakes func() ([]engine.Handshake, error)
 	devices    func() map[int]engine.DeviceEvent
+	setEngine  func(e *engine.Info, private []byte, params map[string]string) error
+	privateKey func(e *engine.Info) ([]byte, error)
+
+	// running overrides an inspected engine's key and parameters after a
+	// successful SetEngine, as the panel would report them.
+	running  map[string]runningEngine
+	setCalls []setEngineCall
 
 	inspects   int
 	ensured    []engine.Peer
 	removed    []string
 	reconciled [][]engine.Peer
 	applies    []applyCall
+}
+
+type runningEngine struct {
+	public []byte
+	params map[string]string
+}
+
+// setEngineCall is one SetEngine call of the fake engine.
+type setEngineCall struct {
+	engine  string
+	private []byte
+	params  map[string]string
 }
 
 // applyCall is one Apply call of the fake engine.
@@ -164,8 +186,60 @@ func (f *fakeEngine) Inspect(context.Context) (*engine.View, error) {
 	f.mu.Lock()
 	f.inspects++
 	fn := f.inspect
+	running := maps.Clone(f.running)
 	f.mu.Unlock()
-	return fn()
+	v, err := fn()
+	if v != nil {
+		for id, r := range running {
+			if e := v.Engines[id]; e != nil {
+				c := *e
+				c.PublicKey, c.Params = r.public, maps.Clone(r.params)
+				v.Engines[id] = &c
+			}
+		}
+	}
+	return v, err
+}
+
+// SetEngine records the call; unset, it succeeds and the engine then
+// runs the settings.
+func (f *fakeEngine) SetEngine(_ context.Context, e *engine.Info, private []byte, params map[string]string) error {
+	f.mu.Lock()
+	f.setCalls = append(f.setCalls, setEngineCall{engine: e.ID, private: append([]byte(nil), private...), params: maps.Clone(params)})
+	fn := f.setEngine
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(e, private, params); err != nil {
+			return err
+		}
+	}
+	public, err := engine.PublicKey(private)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.running == nil {
+		f.running = map[string]runningEngine{}
+	}
+	f.running[e.ID] = runningEngine{public: public, params: maps.Clone(params)}
+	return nil
+}
+
+func (f *fakeEngine) PrivateKey(_ context.Context, e *engine.Info) ([]byte, error) {
+	f.mu.Lock()
+	fn := f.privateKey
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("%w: no private key in the fake", engine.ErrPrecondition)
+	}
+	return fn(e)
+}
+
+func (f *fakeEngine) setEngineCalls() []setEngineCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]setEngineCall(nil), f.setCalls...)
 }
 
 func (f *fakeEngine) Ensure(_ context.Context, _ *engine.View, p engine.Peer) (bool, error) {
@@ -312,12 +386,13 @@ func (s *fastSleep) Waits() []time.Duration {
 }
 
 type agentOpts struct {
-	eng   Engine
-	st    *store.Store
-	clock *fakeClock
-	log   *slog.Logger
-	cfg   *config.Config
-	id    *identity.Identity
+	eng     Engine
+	st      *store.Store
+	clock   *fakeClock
+	log     *slog.Logger
+	cfg     *config.Config
+	id      *identity.Identity
+	sealing *sealing.Key
 }
 
 // newTestAgent builds an Agent with fakes; a.send is left nil.
@@ -341,7 +416,7 @@ func newTestAgent(t *testing.T, o agentOpts) *Agent {
 	if o.id == nil {
 		o.id = &identity.Identity{}
 	}
-	return New(Options{Config: o.cfg, Node: &identity.Node{NodeID: "node-1"}, Identity: o.id, Store: o.st, Engine: o.eng,
+	return New(Options{Config: o.cfg, Node: &identity.Node{NodeID: "node-1"}, Identity: o.id, Store: o.st, Engine: o.eng, Sealing: o.sealing,
 		Sampler: sysinfo.NewAt(t.TempDir()), Log: o.log, Version: "9.9.9-test", Now: o.clock.Now})
 }
 

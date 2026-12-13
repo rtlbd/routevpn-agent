@@ -480,3 +480,35 @@ func TestConcurrentUse(t *testing.T) {
 		}
 	}
 }
+
+func TestEngineSettings(t *testing.T) {
+	s, path := open(t)
+	if e, err := s.EngineSettings("default"); err != nil || e != nil {
+		t.Fatalf("%v %v", e, err)
+	}
+	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	rec := EngineSettings{Generation: 3, SealedKey: []byte{1, 2, 3}, Params: map[string]string{"Jc": "4"}, At: at}
+	if err := s.SetEngineSettings("default", rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetEngineSettings("edge", EngineSettings{Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// It survives a restart.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	got, err := s.EngineSettings("default")
+	if err != nil || got == nil || got.Generation != 3 || string(got.SealedKey) != "\x01\x02\x03" || got.Params["Jc"] != "4" || !got.At.Equal(at) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	all, err := s.AllEngineSettings()
+	if err != nil || len(all) != 2 || all["edge"].Generation != 1 {
+		t.Fatalf("%v %v", all, err)
+	}
+}
