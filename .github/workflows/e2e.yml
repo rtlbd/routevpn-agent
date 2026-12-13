@@ -3,7 +3,7 @@
 # with the Agent, and a real AmneziaWG client. See docs/testing.md.
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
-# defaults to ["self-hosted","docker-runner"], like routevpn-core's CI.
+# defaults to ["ubuntu-latest"] (GitHub-hosted), like routevpn-core's CI.
 #
 # The Core is a private repository. It is read without any key or token:
 # routevpn-core's core-source action copies its files here, and GitHub
@@ -35,7 +35,7 @@ env:
 jobs:
   e2e:
     name: End-to-end with the Core
-    runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
     timeout-minutes: 45
     env:
       # A project and host ports of its own, so this job cannot collide with
