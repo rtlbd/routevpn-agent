@@ -100,15 +100,19 @@ here.
 
 `.github/workflows/ci.yml` runs the static checks, the unit tests, govulncheck
 and `make test-xui` on every pull request and push to `main`. Like
-routevpn-core, the jobs run on self-hosted runners labelled `docker-runner`
-by default (`runs-on: ${{ fromJSON(vars.RUNS_ON || '["self-hosted","docker-runner"]') }}`);
-set the repository variable `RUNS_ON` (a JSON array) to use other runners.
-The release workflow (`release.yml`) uses `RELEASE_RUNS_ON`, then `RUNS_ON`,
-and by default the same self-hosted pool (since 2026-12-01, to avoid
-GitHub-hosted minutes). That pool also runs pull-request jobs and keeps Docker
-images, build cache and a shared tool cache between jobs, so an earlier pull
-request could poison what a release builds with; this is an accepted risk.
-Set `RELEASE_RUNS_ON` to `["ubuntu-latest"]` for a fresh GitHub-hosted VM.
+routevpn-core, the jobs run on GitHub-hosted runners by default
+(`runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}`, since
+2026-12-13); set the repository variable `RUNS_ON` (a JSON array) to use other
+runners. The release workflow (`release.yml`) uses `RELEASE_RUNS_ON`, then
+`RUNS_ON`, and by default `["ubuntu-latest"]`: a fresh VM per release.
+
+Do not point these variables at a self-hosted pool that also runs
+pull-request jobs. Such a pool keeps Docker images, build cache and a tool
+cache between jobs, so a pull request could poison what a release builds with,
+and in a public repository anyone can open a pull request. This repository
+and routevpn-core must be made public together: each one's end-to-end
+workflow uses an action from the other, and a public repository cannot use
+an action from a private one.
 Runners need Docker, make, bash, curl, tar and sha256sum; Go is installed by
 `actions/setup-go`. The systemd unit check needs `systemd-analyze` and is
 skipped with a warning without it.
