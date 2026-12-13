@@ -4,7 +4,9 @@
 # client (make test-e2e). See run.py.
 #
 # Needs a running Core stack started from a routevpn-core checkout with its
-# Compose file (docker compose up -d, development PKI in secrets/pki).
+# Compose file (docker compose up -d, development PKI in secrets/pki), and a
+# caller who may use Docker. Root is not needed: what takes root on the
+# Agent's files is done in a container (as_root in run.py).
 #
 # Environment:
 #   CORE_DIR              the routevpn-core checkout (default ../routevpn-core)
@@ -13,7 +15,7 @@
 #   E2E_MAILPIT           Mailpit (default http://127.0.0.1:${MAILPIT_UI_PORT:-8025})
 #   XUI_DIR               an extracted 3x-ui v3.12.0 release (else downloaded)
 #   AWG_IMAGE             an image built by test/awg/image.sh (else built here)
-#   E2E_KEEP=1            keep the containers afterwards
+#   E2E_KEEP=1            keep the containers afterwards (not the work directory)
 set -eu
 cd "$(dirname "$0")/../.."
 CORE_DIR=$(cd "${CORE_DIR:-../routevpn-core}" && pwd)
@@ -35,6 +37,8 @@ work=$(mktemp -d "$PWD/.e2e-work/run.XXXXXX")
 # checkout's binary.
 arch=$(go env GOARCH)
 AGENT_IMAGE="routevpn-agent:e2e-${E2E_PREFIX:-rv-e2e}-$$"
+# The caller can remove all of $work: the Agent's directories in it belong to
+# the Agent's uid, and run.py removes them before it ends (as_root there).
 trap 'rm -rf "$work"; docker rmi "$AGENT_IMAGE" >/dev/null 2>&1 || true' EXIT
 chmod 755 "$work"
 mkdir "$work/image"

@@ -4,7 +4,7 @@
 |---|---|---|
 | `make test` | unit tests with the race detector | Go |
 | `make test-xui` | the adapter against the official 3x-ui v3.12.0 release (`internal/engine/xui_integration_test.go`) | Docker; downloads 3x-ui and checks its sha256 (or `XUI_DIR=` an extracted release) |
-| `make test-e2e` | the whole Agent with the real Core, 3x-ui and real AmneziaWG clients, the official Linux client among them (`test/e2e/run.py`) | Docker, Python 3 with `cryptography`, a running Core stack; Git and network access to build the official client (`test/awg/image.sh`) |
+| `make test-e2e` | the whole Agent with the real Core, 3x-ui and real AmneziaWG clients, the official Linux client among them (`test/e2e/run.py`) | Docker and the right to use it (no root, no `sudo`: [below](#end-to-end-test)), Go, Python 3 with `cryptography`, a running Core stack; Git and network access to build the official client (`test/awg/image.sh`) |
 | `make vet staticcheck golangci-lint vuln fmt-check tidy-check proto-check shellcheck` | static checks (CI runs them all) | Go, Docker for shellcheck |
 | `make proto-sync-check CORE_DIR=../routevpn-core` | the protocol copy equals the Core's | a Core checkout |
 
@@ -80,6 +80,26 @@ checks, with nothing mocked:
 12. the Agent's log holds no token or key (the device and server private
     keys included), no error and no AmneziaWG device failure.
 
+**Without root.** The caller needs Docker and the right to use it, not root
+and not `sudo`: the test runs as an ordinary user (a GitHub-hosted runner's
+`runner`, a developer in the `docker` group) and as root (a CI runner that
+itself runs in a container) alike. The Agent still runs unprivileged, as
+under systemd: as a user of its own (uid 64917 in the test, which nothing
+else uses) without capabilities, and only that user can read its
+configuration and state (directories of mode 0700 that belong to it).
+Giving directories to another user, changing them after that and removing
+them take root, so the test does these three things as root in a container
+that has its work directory mounted (`as_root` in `run.py`, with the curl
+image the test uses anyway): the change of owner, the removal of the
+enrolment token after the enrolment, and the removal of both directories at
+the end, also when the test fails and with `E2E_KEEP=1` (which keeps the
+containers, not the work directory). The work directory is `.e2e-work/` in
+the checkout, not `/tmp`: Docker resolves bind mounts on its own host, and
+a CI runner that runs in a container shares only its workspace with that
+host (at the same path). A run that is killed before it can clean up leaves
+the two directories there; remove them as root, or with
+`docker run --rm -u 0 -v "$PWD/.e2e-work:/w" --entrypoint sh curlimages/curl:8.17.0 -c 'rm -rf /w/run.*'`.
+
 **The official client** (`test/awg/image.sh`) is built from the upstream
 sources at pinned commits: amneziawg-go v3.1.20261116 and amneziawg-tools
 v3.1.20260812 (`awg`, `awg-quick`), the pair upstream's own amneziawg-go
@@ -120,7 +140,10 @@ skipped with a warning without it.
 `.github/workflows/e2e.yml` runs `make test-e2e` against the Core on every
 pull request and push to `main`: it takes routevpn-core's files, builds and
 starts its Compose stack with throwaway secrets and its own host ports, and
-runs the test. Runs are serialised (`concurrency: agent-e2e`).
+runs the test. It installs Python and `cryptography` for the test's driver
+(`actions/setup-python`, pip), and everything runs as the runner's ordinary
+user: the test needs no root and no `sudo` ([above](#end-to-end-test)). Runs
+are serialised (`concurrency: agent-e2e`).
 routevpn-core's `agent-e2e.yml` runs the same test from the Core's side,
 against this repository.
 
@@ -136,11 +159,13 @@ above its own. To release an existing tag again with the workflow on `main`
 Attestations run only with the repository variable `ATTESTATIONS=true`
 ([install.md](install.md)).
 
-Both repositories are private, and neither job uses a key or a token: each
-repository has a small composite action (`.github/actions/agent-source`
-here, `.github/actions/core-source` in routevpn-core) that copies its files
-into the caller's workspace, and GitHub downloads the repository to run it.
-That needs, once, in **each** of the two repositories:
+Neither job uses a key or a token: each repository has a small composite
+action (`.github/actions/agent-source` here, `.github/actions/core-source`
+in routevpn-core) that copies its files into the caller's workspace, and
+GitHub downloads the repository to run it. Both repositories are public
+(checked 2026-12-13), and a public repository's actions need no setting. If
+both are made private again, that needs, once, in **each** of the two
+repositories:
 
 > Settings → Actions → General → Access → "Accessible from repositories
 > owned by rtlbd"
