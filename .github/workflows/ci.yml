@@ -1,7 +1,8 @@
 # Checks on every pull request and push to main: formatting, vet,
 # staticcheck, golangci-lint, govulncheck, go.mod tidiness, generated code,
-# shellcheck, unit tests with the race detector, and the integration tests
-# against the official 3x-ui v3.12.0 release (downloaded, sha256-checked).
+# shellcheck, unit tests with the race detector, the integration tests
+# against the official 3x-ui v3.12.0 release (downloaded, sha256-checked),
+# and the release-files image built and checked (not pushed).
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["ubuntu-latest"] (GitHub-hosted), like routevpn-core's CI. The
@@ -97,3 +98,18 @@ jobs:
         with:
           go-version-file: go.mod
       - run: make test-xui
+
+  release-image:
+    name: Release-files image
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      # What the release workflow pushes, built and checked (not pushed).
+      - run: make dist VERSION=0.0.0
+      - run: make release-image TAG=v0.0.0 RELEASE_IMAGE=routevpn-agent-release-ci

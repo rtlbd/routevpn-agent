@@ -271,6 +271,14 @@ yourself, and systemd's sandbox is replaced by the container's.
 Pull it by the digest in the release notes. Logging in needs a token with
 `read:packages` while the package is private.
 
+Every release also publishes its files as a second image,
+`ghcr.io/rtlbd/routevpn-agent-release:vX.Y.Z`. It holds `SHA256SUMS`, `install.sh`,
+`routevpn-agent.service`, both binaries and `VERSION` in `/agent-release`, and
+nothing to run. It is for a Core: its `make up` pulls it with the same
+registry login as its own images and serves the files to new nodes (one-command
+node setup; `AGENT_RELEASE_IMAGE` in routevpn-core). The release workflow
+checks the files in the image against `SHA256SUMS` before it pushes it.
+
 ```sh
 IMAGE=ghcr.io/rtlbd/routevpn-agent@sha256:...   # from the release notes
 sudo install -d -m 0750 -o root -g 65532 /etc/routevpn-agent

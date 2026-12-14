@@ -22,6 +22,29 @@ dist: ## Build release binaries (linux/amd64, linux/arm64), the installer and SH
 	cp deploy/install.sh deploy/routevpn-agent.service dist/
 	cd dist && sha256sum routevpn-agent-linux-amd64 routevpn-agent-linux-arm64 install.sh routevpn-agent.service > SHA256SUMS
 
+# The release-files image (deploy/release-image.Dockerfile) for both
+# platforms, from dist/ after `make dist`, tagged RELEASE_IMAGE:TAG-<arch>.
+# Each is checked: exactly the five release files and VERSION, every file
+# matching SHA256SUMS. The release workflow pushes the images; CI only builds
+# and checks them.
+RELEASE_IMAGE ?= routevpn-agent-release
+.PHONY: release-image
+release-image: ## Build and check the release-files image from dist/ (TAG=vX.Y.Z, RELEASE_IMAGE)
+	@[ -n "$(TAG)" ] || { echo "usage: make release-image TAG=vX.Y.Z [RELEASE_IMAGE=name]" >&2; exit 2; }
+	printf '%s\n' "$(TAG)" > dist/VERSION
+	@set -e; for arch in amd64 arm64; do \
+	  docker build --platform "linux/$$arch" --provenance=false --sbom=false -t "$(RELEASE_IMAGE):$(TAG)-$$arch" -f deploy/release-image.Dockerfile dist/; \
+	  check=$$(mktemp -d); \
+	  cid=$$(docker create --platform "linux/$$arch" "$(RELEASE_IMAGE):$(TAG)-$$arch" /none); \
+	  docker cp "$$cid:/agent-release/." "$$check/"; \
+	  docker rm "$$cid" >/dev/null; \
+	  (cd "$$check" && sha256sum -c --strict SHA256SUMS && [ "$$(cat VERSION)" = "$(TAG)" ]); \
+	  n=$$(ls -A "$$check" | wc -l); \
+	  rm -r -- "$$check"; \
+	  [ "$$n" = 6 ] || { echo "release-image: $$n files in the $$arch image, want 6" >&2; exit 1; }; \
+	done; \
+	echo "release-image: $(RELEASE_IMAGE):$(TAG)-amd64 and -arm64 hold the release files"
+
 .PHONY: test
 test: ## Unit tests with the race detector
 	$(GO) test -race -count=1 ./...

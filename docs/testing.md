@@ -7,6 +7,7 @@
 | `make test-e2e` | the whole Agent with the real Core, 3x-ui and real AmneziaWG clients, the official Linux client among them (`test/e2e/run.py`) | Docker and the right to use it (no root, no `sudo`: [below](#end-to-end-test)), Go, Python 3 with `cryptography`, a running Core stack; Git and network access to build the official client (`test/awg/image.sh`) |
 | `make vet staticcheck golangci-lint vuln fmt-check tidy-check proto-check shellcheck` | static checks (CI runs them all) | Go, Docker for shellcheck |
 | `make proto-sync-check CORE_DIR=../routevpn-core` | the protocol copy equals the Core's | a Core checkout |
+| `make dist release-image TAG=vX.Y.Z` | the release-files image for a Core (`deploy/release-image.Dockerfile`), both platforms: exactly the release files and `VERSION`, each matching `SHA256SUMS` (CI builds and checks it; the release workflow also pushes it) | Docker |
 
 `make test-xui` includes `TestRealPanelCreateInbound`: `create-inbound`'s
 inbound on the real panel, a second run that changes nothing, and its

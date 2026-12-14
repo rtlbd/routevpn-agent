@@ -1,7 +1,9 @@
 # Release: on a version tag on main, test, build the static binaries
 # (linux/amd64, linux/arm64), the installer and SHA256SUMS; build, scan and
 # push the container image ghcr.io/<owner>/<repo>:<tag> (both
-# architectures, from the same binaries); and publish a GitHub release.
+# architectures, from the same binaries) and the release-files image
+# ghcr.io/<owner>/<repo>-release:<tag> (the release's files, for a Core's
+# node setup); and publish a GitHub release.
 # Installing stays a manual, documented step (docs/install.md).
 #
 # Attestations (signed build provenance, GitHub artifact attestations) run
@@ -141,12 +143,39 @@ jobs:
           digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for the index"; exit 1; }
           echo "DIGEST=$digest" >> "$GITHUB_ENV"
+      - name: Release-files image (build, check, push)
+        # ghcr.io/<owner>/<repo>-release:<tag>: the files of this release and
+        # VERSION in /agent-release (deploy/release-image.Dockerfile). A Core's
+        # `make up` pulls it with the registry login it has for its own images
+        # (routevpn-core AGENT_RELEASE_IMAGE). `make release-image` builds both
+        # platforms (the same files, no build steps) and checks each against
+        # SHA256SUMS. Pushed with the login of the step above.
+        run: |
+          make release-image TAG="$TAG" RELEASE_IMAGE="$IMAGE-release"
+          refs=()
+          for arch in amd64 arm64; do
+            docker push "$IMAGE-release:$TAG-$arch"
+            d=$(docker image inspect "$IMAGE-release:$TAG-$arch" --format '{{join .RepoDigests "\n"}}' | grep "^$IMAGE-release@" | cut -d@ -f2)
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for the release-files image ($arch)"; exit 1; }
+            refs+=("$IMAGE-release@$d")
+          done
+          docker buildx imagetools create -t "$IMAGE-release:$TAG" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE-release:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "no digest for the release-files index"; exit 1; }
+          echo "RELEASE_DIGEST=$digest" >> "$GITHUB_ENV"
       - name: Attest build provenance of the image
         if: vars.ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+      - name: Attest build provenance of the release-files image
+        if: vars.ATTESTATIONS == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-name: ${{ env.IMAGE }}-release
+          subject-digest: ${{ env.RELEASE_DIGEST }}
           push-to-registry: true
       - name: Publish the release
         env:
@@ -157,7 +186,7 @@ jobs:
           if [ "$ATTESTATIONS" = true ]; then
             verify="Verify a download: gh attestation verify FILE --repo $GITHUB_REPOSITORY; the image: gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY."
           fi
-          notes="Install or upgrade: see docs/install.md. Container image: $IMAGE:$TAG ($IMAGE@$DIGEST). $verify"
+          notes="Install or upgrade: see docs/install.md. Container image: $IMAGE:$TAG ($IMAGE@$DIGEST). For a Core (AGENT_RELEASE_IMAGE): $IMAGE-release:$TAG ($IMAGE-release@$RELEASE_DIGEST). $verify"
           files=(dist/routevpn-agent-linux-amd64 dist/routevpn-agent-linux-arm64 dist/install.sh dist/routevpn-agent.service dist/SHA256SUMS)
           if body=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.body // ""' 2>/dev/null); then
             # A release for the tag exists already (published by hand, or by
@@ -179,8 +208,10 @@ jobs:
             echo
             echo "Image: \`$IMAGE:$TAG\` = \`$IMAGE@$DIGEST\` (linux/amd64, linux/arm64)"
             echo
+            echo "Release files for a Core: \`$IMAGE-release:$TAG\` = \`$IMAGE-release@$RELEASE_DIGEST\`"
+            echo
             if [ "$ATTESTATIONS" = true ]; then
-              echo "Attestations: files and image."
+              echo "Attestations: files and images."
             else
               echo "Attestations: skipped (repository variable ATTESTATIONS is not \"true\")."
             fi
@@ -189,4 +220,4 @@ jobs:
         if: always()
         run: |
           rm -rf "$RUNNER_TEMP/docker-config"
-          for arch in amd64 arm64; do docker rmi "$IMAGE:$TAG-$arch" >/dev/null 2>&1 || true; done
+          for arch in amd64 arm64; do docker rmi "$IMAGE:$TAG-$arch" "$IMAGE-release:$TAG-$arch" >/dev/null 2>&1 || true; done
