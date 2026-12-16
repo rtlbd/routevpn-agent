@@ -11,7 +11,7 @@ package routevpn.agent.v1;
 import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1;agentv1";
+option go_package = "github.com/rtlbd/routevpn-core/api/gen/go/routevpn/agent/v1;agentv1";
 
 // AgentService is served by the Core node gateway. The Agent always dials
 // out to the Core; nodes expose no management port.
@@ -351,6 +351,13 @@ message HeartbeatRequest {
   // the Core seals server private keys to it (EnsureEngine). Required with
   // the capability "engine_settings.v1".
   bytes sealing_public_key = 8;
+  // How long the Agent's previous Heartbeat call took, measured by the
+  // Agent from sending the request to receiving the response (the node's
+  // round trip to the Core, TLS and the Core's handling included). Unset on
+  // the first heartbeat after the Agent starts and after a failed call.
+  // At most 60 s. The Core shows it as the node's latency; an Agent that
+  // never sets it keeps working (the latency then shows as unknown).
+  google.protobuf.Duration previous_round_trip = 9;
 }
 
 // EngineInfo describes the VPN engine clients connect to.

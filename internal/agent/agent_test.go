@@ -531,6 +531,53 @@ func TestHeartbeatLoop(t *testing.T) {
 	}
 }
 
+// The Agent reports how long its previous heartbeat call took (the node's
+// latency to the Core): none on the first call, after a failed one, or when
+// the call took longer than the Core accepts.
+func TestHeartbeatReportsRoundTrip(t *testing.T) {
+	clock := newClock()
+	a := newTestAgent(t, agentOpts{clock: clock})
+	a.setView(testView(), nil)
+	ok := &agentv1.HeartbeatResponse{HeartbeatInterval: durationpb.New(15 * time.Second)}
+	steps := []struct {
+		took time.Duration
+		fail bool
+	}{
+		{took: 85 * time.Millisecond},
+		{took: 120 * time.Millisecond},
+		{took: 3 * time.Second, fail: true},
+		{took: 90 * time.Millisecond},
+		{took: maxRoundTrip + time.Second},
+		{took: 40 * time.Millisecond},
+		{took: time.Millisecond},
+	}
+	i := 0
+	fc := &fakeClient{heartbeat: func(*agentv1.HeartbeatRequest) (*agentv1.HeartbeatResponse, error) {
+		st := steps[i]
+		i++
+		clock.Advance(st.took)
+		if st.fail {
+			return nil, status.Error(codes.Unavailable, "no")
+		}
+		return ok, nil
+	}}
+	s := &sleepRecorder{rounds: len(steps)}
+	a.sleep = s.sleep
+	a.heartbeatLoop(context.Background(), fakeConn(fc))
+
+	var got []string
+	for _, r := range fc.hbReqs {
+		if rt := r.GetPreviousRoundTrip(); rt == nil {
+			got = append(got, "-")
+		} else {
+			got = append(got, rt.AsDuration().String())
+		}
+	}
+	if want := "- 85ms 120ms - 90ms - 40ms"; strings.Join(got, " ") != want {
+		t.Fatalf("reported round trips %q, want %q", strings.Join(got, " "), want)
+	}
+}
+
 func TestHeartbeatLoopStopsWithContext(t *testing.T) {
 	a := newTestAgent(t, agentOpts{})
 	a.setView(testView(), nil)
