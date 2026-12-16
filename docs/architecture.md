@@ -33,7 +33,7 @@ out: to the Core's node gateway and to the panel on loopback.
 
 | Loop | Interval | Does |
 |---|---|---|
-| heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics, capabilities, the sealing public key |
+| heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics, capabilities, the sealing public key, how long the previous heartbeat call took (`previous_round_trip`: the node's latency to the Core; not sent on the first call, after a failed one, or above 60 s) |
 | stream | always open, reconnects with backoff | receives commands, sends results and events |
 | monitor | 30 s | re-reads the panel; restores engine settings changed by hand; when Xray restarted, checks for drift, then reports `EngineRestarted` |
 | handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced; reads 3x-ui's AmneziaWG device failures for health |

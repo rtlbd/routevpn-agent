@@ -19,6 +19,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1"
@@ -351,10 +352,24 @@ func (a *Agent) refused(err error) bool {
 	return true
 }
 
+// maxRoundTrip bounds the heartbeat round trip the Agent reports (the
+// Core rejects longer ones).
+const maxRoundTrip = 60 * time.Second
+
 func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 	wait := time.Duration(0)
+	// The previous call's round trip, sent with the next heartbeat: the
+	// node's latency to the Core. None after a failed call.
+	var rtt *durationpb.Duration
 	for a.sleep(ctx, wait) {
-		resp, err := conn.Heartbeat(ctx, a.heartbeatRequest())
+		req := a.heartbeatRequest()
+		req.PreviousRoundTrip = rtt
+		start := a.now()
+		resp, err := conn.Heartbeat(ctx, req)
+		rtt = nil
+		if took := a.now().Sub(start); err == nil && took >= 0 && took <= maxRoundTrip {
+			rtt = durationpb.New(took)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return

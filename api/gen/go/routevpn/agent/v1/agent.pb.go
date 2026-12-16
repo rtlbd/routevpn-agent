@@ -2140,8 +2140,15 @@ type HeartbeatRequest struct {
 	// the Core seals server private keys to it (EnsureEngine). Required with
 	// the capability "engine_settings.v1".
 	SealingPublicKey []byte `protobuf:"bytes,8,opt,name=sealing_public_key,json=sealingPublicKey,proto3" json:"sealing_public_key,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// How long the Agent's previous Heartbeat call took, measured by the
+	// Agent from sending the request to receiving the response (the node's
+	// round trip to the Core, TLS and the Core's handling included). Unset on
+	// the first heartbeat after the Agent starts and after a failed call.
+	// At most 60 s. The Core shows it as the node's latency; an Agent that
+	// never sets it keeps working (the latency then shows as unknown).
+	PreviousRoundTrip *durationpb.Duration `protobuf:"bytes,9,opt,name=previous_round_trip,json=previousRoundTrip,proto3" json:"previous_round_trip,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *HeartbeatRequest) Reset() {
@@ -2226,6 +2233,13 @@ func (x *HeartbeatRequest) GetEngines() []*EngineInfo {
 func (x *HeartbeatRequest) GetSealingPublicKey() []byte {
 	if x != nil {
 		return x.SealingPublicKey
+	}
+	return nil
+}
+
+func (x *HeartbeatRequest) GetPreviousRoundTrip() *durationpb.Duration {
+	if x != nil {
+		return x.PreviousRoundTrip
 	}
 	return nil
 }
@@ -2650,7 +2664,7 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\tchain_der\x18\x02 \x03(\fR\bchainDer\x127\n" +
 	"\tnot_after\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\bnotAfter\x12;\n" +
 	"\vrenew_after\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"renewAfter\"\xa0\x03\n" +
+	"renewAfter\"\xeb\x03\n" +
 	"\x10HeartbeatRequest\x12#\n" +
 	"\ragent_version\x18\x01 \x01(\tR\fagentVersion\x12D\n" +
 	"\rengine_status\x18\x02 \x01(\x0e2\x1f.routevpn.agent.v1.EngineStatusR\fengineStatus\x12%\n" +
@@ -2659,7 +2673,8 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\fcapabilities\x18\x05 \x03(\tR\fcapabilities\x125\n" +
 	"\x06engine\x18\x06 \x01(\v2\x1d.routevpn.agent.v1.EngineInfoR\x06engine\x127\n" +
 	"\aengines\x18\a \x03(\v2\x1d.routevpn.agent.v1.EngineInfoR\aengines\x12,\n" +
-	"\x12sealing_public_key\x18\b \x01(\fR\x10sealingPublicKey\"\xca\x02\n" +
+	"\x12sealing_public_key\x18\b \x01(\fR\x10sealingPublicKey\x12I\n" +
+	"\x13previous_round_trip\x18\t \x01(\v2\x19.google.protobuf.DurationR\x11previousRoundTrip\"\xca\x02\n" +
 	"\n" +
 	"EngineInfo\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12*\n" +
@@ -2720,7 +2735,7 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\fRegisterNode\x12&.routevpn.agent.v1.RegisterNodeRequest\x1a'.routevpn.agent.v1.RegisterNodeResponse\x12k\n" +
 	"\x10RenewCertificate\x12*.routevpn.agent.v1.RenewCertificateRequest\x1a+.routevpn.agent.v1.RenewCertificateResponse\x12V\n" +
 	"\tHeartbeat\x12#.routevpn.agent.v1.HeartbeatRequest\x1a$.routevpn.agent.v1.HeartbeatResponse\x12T\n" +
-	"\aConnect\x12!.routevpn.agent.v1.ConnectRequest\x1a\".routevpn.agent.v1.ConnectResponse(\x010\x01BFZDgithub.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1;agentv1b\x06proto3"
+	"\aConnect\x12!.routevpn.agent.v1.ConnectRequest\x1a\".routevpn.agent.v1.ConnectResponse(\x010\x01BEZCgithub.com/rtlbd/routevpn-core/api/gen/go/routevpn/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_routevpn_agent_v1_agent_proto_rawDescOnce sync.Once
@@ -2813,25 +2828,26 @@ var file_routevpn_agent_v1_agent_proto_depIdxs = []int32{
 	33, // 32: routevpn.agent.v1.HeartbeatRequest.metrics:type_name -> routevpn.agent.v1.NodeMetrics
 	32, // 33: routevpn.agent.v1.HeartbeatRequest.engine:type_name -> routevpn.agent.v1.EngineInfo
 	32, // 34: routevpn.agent.v1.HeartbeatRequest.engines:type_name -> routevpn.agent.v1.EngineInfo
-	36, // 35: routevpn.agent.v1.EngineInfo.params:type_name -> routevpn.agent.v1.EngineInfo.ParamsEntry
-	37, // 36: routevpn.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
-	38, // 37: routevpn.agent.v1.HeartbeatResponse.heartbeat_interval:type_name -> google.protobuf.Duration
-	2,  // 38: routevpn.agent.v1.HeartbeatResponse.admin_state:type_name -> routevpn.agent.v1.AdminState
-	3,  // 39: routevpn.agent.v1.HeartbeatResponse.health:type_name -> routevpn.agent.v1.HealthState
-	37, // 40: routevpn.agent.v1.HeartbeatResponse.certificate_renew_after:type_name -> google.protobuf.Timestamp
-	26, // 41: routevpn.agent.v1.AgentService.RegisterNode:input_type -> routevpn.agent.v1.RegisterNodeRequest
-	28, // 42: routevpn.agent.v1.AgentService.RenewCertificate:input_type -> routevpn.agent.v1.RenewCertificateRequest
-	31, // 43: routevpn.agent.v1.AgentService.Heartbeat:input_type -> routevpn.agent.v1.HeartbeatRequest
-	4,  // 44: routevpn.agent.v1.AgentService.Connect:input_type -> routevpn.agent.v1.ConnectRequest
-	27, // 45: routevpn.agent.v1.AgentService.RegisterNode:output_type -> routevpn.agent.v1.RegisterNodeResponse
-	29, // 46: routevpn.agent.v1.AgentService.RenewCertificate:output_type -> routevpn.agent.v1.RenewCertificateResponse
-	34, // 47: routevpn.agent.v1.AgentService.Heartbeat:output_type -> routevpn.agent.v1.HeartbeatResponse
-	5,  // 48: routevpn.agent.v1.AgentService.Connect:output_type -> routevpn.agent.v1.ConnectResponse
-	45, // [45:49] is the sub-list for method output_type
-	41, // [41:45] is the sub-list for method input_type
-	41, // [41:41] is the sub-list for extension type_name
-	41, // [41:41] is the sub-list for extension extendee
-	0,  // [0:41] is the sub-list for field type_name
+	38, // 35: routevpn.agent.v1.HeartbeatRequest.previous_round_trip:type_name -> google.protobuf.Duration
+	36, // 36: routevpn.agent.v1.EngineInfo.params:type_name -> routevpn.agent.v1.EngineInfo.ParamsEntry
+	37, // 37: routevpn.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	38, // 38: routevpn.agent.v1.HeartbeatResponse.heartbeat_interval:type_name -> google.protobuf.Duration
+	2,  // 39: routevpn.agent.v1.HeartbeatResponse.admin_state:type_name -> routevpn.agent.v1.AdminState
+	3,  // 40: routevpn.agent.v1.HeartbeatResponse.health:type_name -> routevpn.agent.v1.HealthState
+	37, // 41: routevpn.agent.v1.HeartbeatResponse.certificate_renew_after:type_name -> google.protobuf.Timestamp
+	26, // 42: routevpn.agent.v1.AgentService.RegisterNode:input_type -> routevpn.agent.v1.RegisterNodeRequest
+	28, // 43: routevpn.agent.v1.AgentService.RenewCertificate:input_type -> routevpn.agent.v1.RenewCertificateRequest
+	31, // 44: routevpn.agent.v1.AgentService.Heartbeat:input_type -> routevpn.agent.v1.HeartbeatRequest
+	4,  // 45: routevpn.agent.v1.AgentService.Connect:input_type -> routevpn.agent.v1.ConnectRequest
+	27, // 46: routevpn.agent.v1.AgentService.RegisterNode:output_type -> routevpn.agent.v1.RegisterNodeResponse
+	29, // 47: routevpn.agent.v1.AgentService.RenewCertificate:output_type -> routevpn.agent.v1.RenewCertificateResponse
+	34, // 48: routevpn.agent.v1.AgentService.Heartbeat:output_type -> routevpn.agent.v1.HeartbeatResponse
+	5,  // 49: routevpn.agent.v1.AgentService.Connect:output_type -> routevpn.agent.v1.ConnectResponse
+	46, // [46:50] is the sub-list for method output_type
+	42, // [42:46] is the sub-list for method input_type
+	42, // [42:42] is the sub-list for extension type_name
+	42, // [42:42] is the sub-list for extension extendee
+	0,  // [0:42] is the sub-list for field type_name
 }
 
 func init() { file_routevpn_agent_v1_agent_proto_init() }
