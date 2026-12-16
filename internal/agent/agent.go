@@ -334,7 +334,26 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 		// The Core requires a total; never report 0 used of 0.
 		req.Metrics.MemoryTotalBytes, req.Metrics.MemoryUsedBytes = 1, 0
 	}
+	if h := m.Host; h != nil && h.DiskTotalBytes > 0 && h.DiskUsedBytes <= h.DiskTotalBytes && h.SwapUsedBytes <= h.SwapTotalBytes {
+		req.Metrics.Host = &agentv1.HostMetrics{Load_1M: h.Load1, Load_5M: h.Load5, Load_15M: h.Load15,
+			SwapUsedBytes: h.SwapUsedBytes, SwapTotalBytes: h.SwapTotalBytes, DiskUsedBytes: h.DiskUsedBytes, DiskTotalBytes: h.DiskTotalBytes}
+	}
+	req.HostInfo = a.hostInfo(v)
 	return req
+}
+
+// hostInfo describes the host for the Core's node page: what the sampler
+// reads, and the panel's versions when the panel was read. Texts are made
+// printable and cut to the Core's limit.
+func (a *Agent) hostInfo(v *engine.View) *agentv1.HostInfo {
+	i := a.o.Sampler.Info()
+	text := func(s string) string { return strings.TrimSpace(truncate(strings.TrimSpace(printable(s)), 200)) }
+	h := &agentv1.HostInfo{OsName: text(i.OSName), KernelRelease: text(i.KernelRelease), Architecture: text(i.Architecture),
+		CpuModel: text(i.CPUModel), CpuCores: min(i.CPUCores, 4096)}
+	if v != nil {
+		h.PanelVersion, h.XrayVersion = text(v.PanelVersion), text(v.XrayVersion)
+	}
+	return h
 }
 
 func (a *Agent) refused(err error) bool {

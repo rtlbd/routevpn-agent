@@ -60,7 +60,7 @@ func TestInspectAutoMapping(t *testing.T) {
 	if err != nil || v.Fatal != "" || len(v.Problems) != 0 || len(v.Engines) != 1 {
 		t.Fatalf("%+v %v", v, err)
 	}
-	if !v.XrayRunning || v.XrayUptime != 1234 {
+	if !v.XrayRunning || v.XrayUptime != 1234 || v.PanelVersion != xui.SupportedVersion || v.XrayVersion != "26.1.0" {
 		t.Fatalf("%+v", v)
 	}
 	e := v.Engines[DefaultID]

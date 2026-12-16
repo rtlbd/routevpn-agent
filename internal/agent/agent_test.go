@@ -211,7 +211,7 @@ func TestHeartbeatMetrics(t *testing.T) {
 	a := newTestAgent(t, agentOpts{})
 	a.setView(testView(), nil)
 	m := a.heartbeatRequest().GetMetrics()
-	if m.GetMemoryTotalBytes() != 1 || m.GetMemoryUsedBytes() != 0 {
+	if m.GetMemoryTotalBytes() != 1 || m.GetMemoryUsedBytes() != 0 || m.GetHost() != nil {
 		t.Errorf("metrics without /proc = %v", m)
 	}
 
@@ -221,6 +221,11 @@ func TestHeartbeatMetrics(t *testing.T) {
 		"meminfo": "MemTotal:        2048 kB\nMemAvailable:    1536 kB\n",
 		"net/dev": "Inter-|   Receive\n face |bytes\n  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0\n    lo: 5 0 0 0 0 0 0 0 5 0 0 0 0 0 0 0\n",
 		"uptime":  "3600.50 100.00\n",
+		"loadavg": "1.50 0.75 0.25 1/100 42\n",
+		"cpuinfo": "processor\t: 0\nmodel name\t: Test\x01 CPU\n\nprocessor\t: 1\n",
+
+		"sys/kernel/osrelease": "6.8.0-88-generic\n",
+		"etc/os-release":       "PRETTY_NAME=\"Ubuntu 24.04.3 LTS\"\n",
 	}
 	for name, body := range files {
 		p := filepath.Join(root, name)
@@ -236,6 +241,30 @@ func TestHeartbeatMetrics(t *testing.T) {
 	m = a.heartbeatRequest().GetMetrics()
 	if m.GetMemoryTotalBytes() != 2048*1024 || m.GetMemoryUsedBytes() != 512*1024 || m.GetUptimeSeconds() != 3600 || m.GetActivePeers() != 7 {
 		t.Errorf("metrics = %v", m)
+	}
+	h := m.GetHost()
+	if h.GetLoad_1M() != 1.5 || h.GetLoad_5M() != 0.75 || h.GetLoad_15M() != 0.25 || h.GetSwapTotalBytes() != 0 ||
+		h.GetDiskTotalBytes() == 0 || h.GetDiskUsedBytes() > h.GetDiskTotalBytes() {
+		t.Errorf("host metrics = %v", h)
+	}
+
+	v := testView()
+	v.PanelVersion, v.XrayVersion = "3.12.0", "  26.1.0\n"
+	a.setView(v, nil)
+	info := a.heartbeatRequest().GetHostInfo()
+	if info.GetOsName() != "Ubuntu 24.04.3 LTS" || info.GetKernelRelease() != "6.8.0-88-generic" || info.GetArchitecture() == "" ||
+		info.GetCpuCores() != 2 || info.GetPanelVersion() != "3.12.0" || info.GetXrayVersion() != "26.1.0" {
+		t.Errorf("host info = %v", info)
+	}
+	if model := info.GetCpuModel(); !strings.HasPrefix(model, "Test") || !strings.HasSuffix(model, "CPU") || strings.ContainsRune(model, 1) {
+		t.Errorf("cpu model %q is not made printable", model)
+	}
+
+	// A long text is cut to the Core's limit.
+	v.PanelVersion = strings.Repeat("9", 300)
+	a.setView(v, nil)
+	if n := len(a.heartbeatRequest().GetHostInfo().GetPanelVersion()); n == 0 || n > 200 {
+		t.Errorf("panel version of %d bytes", n)
 	}
 }
 
