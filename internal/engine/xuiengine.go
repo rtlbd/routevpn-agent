@@ -45,6 +45,10 @@ type View struct {
 	// change, so a later start time means one of those.
 	XrayUptime  uint64
 	XrayRunning bool
+	// PanelVersion and XrayVersion are what the panel reports, for the
+	// Core's node page.
+	PanelVersion string
+	XrayVersion  string
 }
 
 // EngineList returns the engines in ID order.
@@ -79,7 +83,8 @@ func (x *XUI) Inspect(ctx context.Context) (*View, error) {
 	if err != nil {
 		return nil, classify(err)
 	}
-	v := &View{Engines: map[string]*Info{}, XrayUptime: st.AppStats.Uptime, XrayRunning: st.Xray.State == "running"}
+	v := &View{Engines: map[string]*Info{}, XrayUptime: st.AppStats.Uptime, XrayRunning: st.Xray.State == "running",
+		PanelVersion: st.PanelVersion, XrayVersion: st.Xray.Version}
 	if st.PanelVersion != xui.SupportedVersion {
 		v.Fatal = fmt.Sprintf("3x-ui %s is not supported: the Agent manages 3x-ui v%s only (its behaviour was verified for that version)",
 			st.PanelVersion, xui.SupportedVersion)

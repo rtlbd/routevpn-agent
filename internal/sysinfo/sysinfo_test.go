@@ -22,9 +22,10 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.write("stat", statText(0, 0, 0, 0, 0, 0, 0, 0))
-	f.write("meminfo", "MemTotal:       2048 kB\nMemFree:         100 kB\nMemAvailable:    1024 kB\n")
+	f.write("meminfo", "MemTotal:       2048 kB\nMemFree:         100 kB\nMemAvailable:    1024 kB\nSwapTotal:       512 kB\nSwapFree:        384 kB\n")
 	f.write("net/dev", netDev(0, 0, 0, 0))
 	f.write("uptime", "12345.67 54321.00\n")
+	f.write("loadavg", "0.92 1.10 0.87 1/234 5678\n")
 	return f
 }
 
@@ -101,6 +102,10 @@ func TestFirstSample(t *testing.T) {
 	f.write("stat", statText(100, 0, 50, 800, 50, 0, 0, 0))
 	f.write("net/dev", netDev(1000, 2000, 300, 400))
 	m := sample(t, NewAt(f.root), t0)
+	if m.Host == nil {
+		t.Fatal("no host metrics")
+	}
+	m.Host = nil // TestHost
 	want := Metrics{
 		MemoryTotalBytes: 2048 * 1024,
 		MemoryUsedBytes:  (2048 - 1024) * 1024,
@@ -283,7 +288,7 @@ func TestBadStat(t *testing.T) {
 }
 
 func TestMissingFiles(t *testing.T) {
-	for _, name := range []string{"stat", "meminfo", "net/dev", "uptime"} {
+	for _, name := range []string{"stat", "meminfo", "net/dev", "uptime", "loadavg"} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			f.remove(name)
@@ -297,6 +302,9 @@ func TestMissingFiles(t *testing.T) {
 			if name != "uptime" && m.UptimeSeconds != 12345 {
 				t.Fatalf("uptime not read: %+v", m)
 			}
+			if (name == "loadavg" || name == "meminfo") != (m.Host == nil) {
+				t.Fatalf("host = %+v without %s", m.Host, name)
+			}
 		})
 	}
 	// Everything missing: every failure is reported, nothing panics.
@@ -304,8 +312,8 @@ func TestMissingFiles(t *testing.T) {
 	if err == nil || m != (Metrics{}) {
 		t.Fatalf("Sample of an empty root = %+v, %v", m, err)
 	}
-	if n := len(err.(interface{ Unwrap() []error }).Unwrap()); n != 4 {
-		t.Fatalf("%d errors reported, want 4: %v", n, err)
+	if n := len(err.(interface{ Unwrap() []error }).Unwrap()); n != 5 {
+		t.Fatalf("%d errors reported, want 5: %v", n, err)
 	}
 }
 

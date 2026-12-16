@@ -2147,8 +2147,12 @@ type HeartbeatRequest struct {
 	// At most 60 s. The Core shows it as the node's latency; an Agent that
 	// never sets it keeps working (the latency then shows as unknown).
 	PreviousRoundTrip *durationpb.Duration `protobuf:"bytes,9,opt,name=previous_round_trip,json=previousRoundTrip,proto3" json:"previous_round_trip,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Facts about the node's host and its software, for operators. Unset by
+	// Agents before 0.1.3; the Core then shows them as unknown. Sent with
+	// every heartbeat; the Core keeps the latest.
+	HostInfo      *HostInfo `protobuf:"bytes,10,opt,name=host_info,json=hostInfo,proto3" json:"host_info,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *HeartbeatRequest) Reset() {
@@ -2244,6 +2248,115 @@ func (x *HeartbeatRequest) GetPreviousRoundTrip() *durationpb.Duration {
 	return nil
 }
 
+func (x *HeartbeatRequest) GetHostInfo() *HostInfo {
+	if x != nil {
+		return x.HostInfo
+	}
+	return nil
+}
+
+// HostInfo describes the node's host. Every string is at most 200
+// characters of printable text; empty means unknown.
+type HostInfo struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The operating system, e.g. "Ubuntu 24.04.3 LTS" (PRETTY_NAME of
+	// os-release).
+	OsName string `protobuf:"bytes,1,opt,name=os_name,json=osName,proto3" json:"os_name,omitempty"`
+	// The kernel release, e.g. "6.8.0-79-generic" (uname -r).
+	KernelRelease string `protobuf:"bytes,2,opt,name=kernel_release,json=kernelRelease,proto3" json:"kernel_release,omitempty"`
+	// The machine architecture, e.g. "x86_64" or "aarch64" (uname -m).
+	Architecture string `protobuf:"bytes,3,opt,name=architecture,proto3" json:"architecture,omitempty"`
+	// The CPU model, e.g. "AMD EPYC 7543 32-Core Processor".
+	CpuModel string `protobuf:"bytes,4,opt,name=cpu_model,json=cpuModel,proto3" json:"cpu_model,omitempty"`
+	// Logical CPUs online, at most 4096; 0 means unknown.
+	CpuCores uint32 `protobuf:"varint,5,opt,name=cpu_cores,json=cpuCores,proto3" json:"cpu_cores,omitempty"`
+	// The 3x-ui panel version, e.g. "3.12.0".
+	PanelVersion string `protobuf:"bytes,6,opt,name=panel_version,json=panelVersion,proto3" json:"panel_version,omitempty"`
+	// The Xray core version the panel runs, e.g. "25.9.11".
+	XrayVersion   string `protobuf:"bytes,7,opt,name=xray_version,json=xrayVersion,proto3" json:"xray_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostInfo) Reset() {
+	*x = HostInfo{}
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostInfo) ProtoMessage() {}
+
+func (x *HostInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostInfo.ProtoReflect.Descriptor instead.
+func (*HostInfo) Descriptor() ([]byte, []int) {
+	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *HostInfo) GetOsName() string {
+	if x != nil {
+		return x.OsName
+	}
+	return ""
+}
+
+func (x *HostInfo) GetKernelRelease() string {
+	if x != nil {
+		return x.KernelRelease
+	}
+	return ""
+}
+
+func (x *HostInfo) GetArchitecture() string {
+	if x != nil {
+		return x.Architecture
+	}
+	return ""
+}
+
+func (x *HostInfo) GetCpuModel() string {
+	if x != nil {
+		return x.CpuModel
+	}
+	return ""
+}
+
+func (x *HostInfo) GetCpuCores() uint32 {
+	if x != nil {
+		return x.CpuCores
+	}
+	return 0
+}
+
+func (x *HostInfo) GetPanelVersion() string {
+	if x != nil {
+		return x.PanelVersion
+	}
+	return ""
+}
+
+func (x *HostInfo) GetXrayVersion() string {
+	if x != nil {
+		return x.XrayVersion
+	}
+	return ""
+}
+
 // EngineInfo describes the VPN engine clients connect to.
 type EngineInfo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -2276,7 +2389,7 @@ type EngineInfo struct {
 
 func (x *EngineInfo) Reset() {
 	*x = EngineInfo{}
-	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[28]
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2288,7 +2401,7 @@ func (x *EngineInfo) String() string {
 func (*EngineInfo) ProtoMessage() {}
 
 func (x *EngineInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[28]
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2301,7 +2414,7 @@ func (x *EngineInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EngineInfo.ProtoReflect.Descriptor instead.
 func (*EngineInfo) Descriptor() ([]byte, []int) {
-	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{28}
+	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *EngineInfo) GetKind() string {
@@ -2360,19 +2473,25 @@ type NodeMetrics struct {
 	CpuPercent       float64 `protobuf:"fixed64,1,opt,name=cpu_percent,json=cpuPercent,proto3" json:"cpu_percent,omitempty"`
 	MemoryUsedBytes  uint64  `protobuf:"varint,2,opt,name=memory_used_bytes,json=memoryUsedBytes,proto3" json:"memory_used_bytes,omitempty"`
 	MemoryTotalBytes uint64  `protobuf:"varint,3,opt,name=memory_total_bytes,json=memoryTotalBytes,proto3" json:"memory_total_bytes,omitempty"`
-	// Network throughput of the VPN interface over the last interval.
+	// Network throughput of the host over the last interval: every
+	// interface but loopback. (The AmneziaWG engine of 3x-ui runs in
+	// userspace and has no interface of its own, so VPN traffic is part of
+	// this figure and is not measured separately.)
 	RxBytesPerSecond uint64 `protobuf:"varint,4,opt,name=rx_bytes_per_second,json=rxBytesPerSecond,proto3" json:"rx_bytes_per_second,omitempty"`
 	TxBytesPerSecond uint64 `protobuf:"varint,5,opt,name=tx_bytes_per_second,json=txBytesPerSecond,proto3" json:"tx_bytes_per_second,omitempty"`
 	// Peers currently configured in the engine.
 	ActivePeers   uint32 `protobuf:"varint,6,opt,name=active_peers,json=activePeers,proto3" json:"active_peers,omitempty"`
 	UptimeSeconds uint64 `protobuf:"varint,7,opt,name=uptime_seconds,json=uptimeSeconds,proto3" json:"uptime_seconds,omitempty"`
+	// Load, swap and disk of the host. Unset by Agents before 0.1.3, and
+	// when the Agent could not read all of them.
+	Host          *HostMetrics `protobuf:"bytes,8,opt,name=host,proto3" json:"host,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodeMetrics) Reset() {
 	*x = NodeMetrics{}
-	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[29]
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2384,7 +2503,7 @@ func (x *NodeMetrics) String() string {
 func (*NodeMetrics) ProtoMessage() {}
 
 func (x *NodeMetrics) ProtoReflect() protoreflect.Message {
-	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[29]
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2397,7 +2516,7 @@ func (x *NodeMetrics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeMetrics.ProtoReflect.Descriptor instead.
 func (*NodeMetrics) Descriptor() ([]byte, []int) {
-	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{29}
+	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *NodeMetrics) GetCpuPercent() float64 {
@@ -2449,6 +2568,111 @@ func (x *NodeMetrics) GetUptimeSeconds() uint64 {
 	return 0
 }
 
+func (x *NodeMetrics) GetHost() *HostMetrics {
+	if x != nil {
+		return x.Host
+	}
+	return nil
+}
+
+// HostMetrics is the host's load, swap and root filesystem.
+type HostMetrics struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Load averages over 1, 5 and 15 minutes (/proc/loadavg), 0 to 10000.
+	Load_1M  float64 `protobuf:"fixed64,1,opt,name=load_1m,json=load1m,proto3" json:"load_1m,omitempty"`
+	Load_5M  float64 `protobuf:"fixed64,2,opt,name=load_5m,json=load5m,proto3" json:"load_5m,omitempty"`
+	Load_15M float64 `protobuf:"fixed64,3,opt,name=load_15m,json=load15m,proto3" json:"load_15m,omitempty"`
+	// Swap in use and in total; both 0 without swap.
+	SwapUsedBytes  uint64 `protobuf:"varint,4,opt,name=swap_used_bytes,json=swapUsedBytes,proto3" json:"swap_used_bytes,omitempty"`
+	SwapTotalBytes uint64 `protobuf:"varint,5,opt,name=swap_total_bytes,json=swapTotalBytes,proto3" json:"swap_total_bytes,omitempty"`
+	// The root filesystem ("/"), as df shows it: used bytes, and the total
+	// the system can use (used plus available to unprivileged users; space
+	// reserved for root is left out). Total is above 0.
+	DiskUsedBytes  uint64 `protobuf:"varint,6,opt,name=disk_used_bytes,json=diskUsedBytes,proto3" json:"disk_used_bytes,omitempty"`
+	DiskTotalBytes uint64 `protobuf:"varint,7,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *HostMetrics) Reset() {
+	*x = HostMetrics{}
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostMetrics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostMetrics) ProtoMessage() {}
+
+func (x *HostMetrics) ProtoReflect() protoreflect.Message {
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostMetrics.ProtoReflect.Descriptor instead.
+func (*HostMetrics) Descriptor() ([]byte, []int) {
+	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *HostMetrics) GetLoad_1M() float64 {
+	if x != nil {
+		return x.Load_1M
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetLoad_5M() float64 {
+	if x != nil {
+		return x.Load_5M
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetLoad_15M() float64 {
+	if x != nil {
+		return x.Load_15M
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetSwapUsedBytes() uint64 {
+	if x != nil {
+		return x.SwapUsedBytes
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetSwapTotalBytes() uint64 {
+	if x != nil {
+		return x.SwapTotalBytes
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetDiskUsedBytes() uint64 {
+	if x != nil {
+		return x.DiskUsedBytes
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetDiskTotalBytes() uint64 {
+	if x != nil {
+		return x.DiskTotalBytes
+	}
+	return 0
+}
+
 type HeartbeatResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	ServerTime        *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=server_time,json=serverTime,proto3" json:"server_time,omitempty"`
@@ -2463,7 +2687,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[30]
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2475,7 +2699,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[30]
+	mi := &file_routevpn_agent_v1_agent_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2488,7 +2712,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{30}
+	return file_routevpn_agent_v1_agent_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *HeartbeatResponse) GetServerTime() *timestamppb.Timestamp {
@@ -2664,7 +2888,7 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\tchain_der\x18\x02 \x03(\fR\bchainDer\x127\n" +
 	"\tnot_after\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\bnotAfter\x12;\n" +
 	"\vrenew_after\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"renewAfter\"\xeb\x03\n" +
+	"renewAfter\"\xa5\x04\n" +
 	"\x10HeartbeatRequest\x12#\n" +
 	"\ragent_version\x18\x01 \x01(\tR\fagentVersion\x12D\n" +
 	"\rengine_status\x18\x02 \x01(\x0e2\x1f.routevpn.agent.v1.EngineStatusR\fengineStatus\x12%\n" +
@@ -2674,7 +2898,17 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\x06engine\x18\x06 \x01(\v2\x1d.routevpn.agent.v1.EngineInfoR\x06engine\x127\n" +
 	"\aengines\x18\a \x03(\v2\x1d.routevpn.agent.v1.EngineInfoR\aengines\x12,\n" +
 	"\x12sealing_public_key\x18\b \x01(\fR\x10sealingPublicKey\x12I\n" +
-	"\x13previous_round_trip\x18\t \x01(\v2\x19.google.protobuf.DurationR\x11previousRoundTrip\"\xca\x02\n" +
+	"\x13previous_round_trip\x18\t \x01(\v2\x19.google.protobuf.DurationR\x11previousRoundTrip\x128\n" +
+	"\thost_info\x18\n" +
+	" \x01(\v2\x1b.routevpn.agent.v1.HostInfoR\bhostInfo\"\xf0\x01\n" +
+	"\bHostInfo\x12\x17\n" +
+	"\aos_name\x18\x01 \x01(\tR\x06osName\x12%\n" +
+	"\x0ekernel_release\x18\x02 \x01(\tR\rkernelRelease\x12\"\n" +
+	"\farchitecture\x18\x03 \x01(\tR\farchitecture\x12\x1b\n" +
+	"\tcpu_model\x18\x04 \x01(\tR\bcpuModel\x12\x1b\n" +
+	"\tcpu_cores\x18\x05 \x01(\rR\bcpuCores\x12#\n" +
+	"\rpanel_version\x18\x06 \x01(\tR\fpanelVersion\x12!\n" +
+	"\fxray_version\x18\a \x01(\tR\vxrayVersion\"\xca\x02\n" +
 	"\n" +
 	"EngineInfo\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12*\n" +
@@ -2689,7 +2923,7 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"ipv6Subnet\x1a9\n" +
 	"\vParamsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb0\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe4\x02\n" +
 	"\vNodeMetrics\x12\x1f\n" +
 	"\vcpu_percent\x18\x01 \x01(\x01R\n" +
 	"cpuPercent\x12*\n" +
@@ -2698,7 +2932,16 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\x13rx_bytes_per_second\x18\x04 \x01(\x04R\x10rxBytesPerSecond\x12-\n" +
 	"\x13tx_bytes_per_second\x18\x05 \x01(\x04R\x10txBytesPerSecond\x12!\n" +
 	"\factive_peers\x18\x06 \x01(\rR\vactivePeers\x12%\n" +
-	"\x0euptime_seconds\x18\a \x01(\x04R\ruptimeSeconds\"\xe6\x02\n" +
+	"\x0euptime_seconds\x18\a \x01(\x04R\ruptimeSeconds\x122\n" +
+	"\x04host\x18\b \x01(\v2\x1e.routevpn.agent.v1.HostMetricsR\x04host\"\xfe\x01\n" +
+	"\vHostMetrics\x12\x17\n" +
+	"\aload_1m\x18\x01 \x01(\x01R\x06load1m\x12\x17\n" +
+	"\aload_5m\x18\x02 \x01(\x01R\x06load5m\x12\x19\n" +
+	"\bload_15m\x18\x03 \x01(\x01R\aload15m\x12&\n" +
+	"\x0fswap_used_bytes\x18\x04 \x01(\x04R\rswapUsedBytes\x12(\n" +
+	"\x10swap_total_bytes\x18\x05 \x01(\x04R\x0eswapTotalBytes\x12&\n" +
+	"\x0fdisk_used_bytes\x18\x06 \x01(\x04R\rdiskUsedBytes\x12(\n" +
+	"\x10disk_total_bytes\x18\a \x01(\x04R\x0ediskTotalBytes\"\xe6\x02\n" +
 	"\x11HeartbeatResponse\x12;\n" +
 	"\vserver_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"serverTime\x12H\n" +
@@ -2750,7 +2993,7 @@ func file_routevpn_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_routevpn_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_routevpn_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
+var file_routevpn_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
 var file_routevpn_agent_v1_agent_proto_goTypes = []any{
 	(CommandStatus)(0),               // 0: routevpn.agent.v1.CommandStatus
 	(EngineStatus)(0),                // 1: routevpn.agent.v1.EngineStatus
@@ -2784,24 +3027,26 @@ var file_routevpn_agent_v1_agent_proto_goTypes = []any{
 	(*RenewCertificateResponse)(nil), // 29: routevpn.agent.v1.RenewCertificateResponse
 	(*IssuedCertificate)(nil),        // 30: routevpn.agent.v1.IssuedCertificate
 	(*HeartbeatRequest)(nil),         // 31: routevpn.agent.v1.HeartbeatRequest
-	(*EngineInfo)(nil),               // 32: routevpn.agent.v1.EngineInfo
-	(*NodeMetrics)(nil),              // 33: routevpn.agent.v1.NodeMetrics
-	(*HeartbeatResponse)(nil),        // 34: routevpn.agent.v1.HeartbeatResponse
-	nil,                              // 35: routevpn.agent.v1.EnsureEngine.ParamsEntry
-	nil,                              // 36: routevpn.agent.v1.EngineInfo.ParamsEntry
-	(*timestamppb.Timestamp)(nil),    // 37: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),      // 38: google.protobuf.Duration
+	(*HostInfo)(nil),                 // 32: routevpn.agent.v1.HostInfo
+	(*EngineInfo)(nil),               // 33: routevpn.agent.v1.EngineInfo
+	(*NodeMetrics)(nil),              // 34: routevpn.agent.v1.NodeMetrics
+	(*HostMetrics)(nil),              // 35: routevpn.agent.v1.HostMetrics
+	(*HeartbeatResponse)(nil),        // 36: routevpn.agent.v1.HeartbeatResponse
+	nil,                              // 37: routevpn.agent.v1.EnsureEngine.ParamsEntry
+	nil,                              // 38: routevpn.agent.v1.EngineInfo.ParamsEntry
+	(*timestamppb.Timestamp)(nil),    // 39: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),      // 40: google.protobuf.Duration
 }
 var file_routevpn_agent_v1_agent_proto_depIdxs = []int32{
 	12, // 0: routevpn.agent.v1.ConnectRequest.result:type_name -> routevpn.agent.v1.CommandResult
 	19, // 1: routevpn.agent.v1.ConnectRequest.event:type_name -> routevpn.agent.v1.Event
-	37, // 2: routevpn.agent.v1.ConnectResponse.deadline:type_name -> google.protobuf.Timestamp
+	39, // 2: routevpn.agent.v1.ConnectResponse.deadline:type_name -> google.protobuf.Timestamp
 	9,  // 3: routevpn.agent.v1.ConnectResponse.ensure_peer:type_name -> routevpn.agent.v1.EnsurePeer
 	10, // 4: routevpn.agent.v1.ConnectResponse.revoke_peer:type_name -> routevpn.agent.v1.RevokePeer
 	11, // 5: routevpn.agent.v1.ConnectResponse.reconcile:type_name -> routevpn.agent.v1.Reconcile
 	6,  // 6: routevpn.agent.v1.ConnectResponse.ensure_engine:type_name -> routevpn.agent.v1.EnsureEngine
 	7,  // 7: routevpn.agent.v1.ConnectResponse.export_engine_key:type_name -> routevpn.agent.v1.ExportEngineKey
-	35, // 8: routevpn.agent.v1.EnsureEngine.params:type_name -> routevpn.agent.v1.EnsureEngine.ParamsEntry
+	37, // 8: routevpn.agent.v1.EnsureEngine.params:type_name -> routevpn.agent.v1.EnsureEngine.ParamsEntry
 	8,  // 9: routevpn.agent.v1.EnsurePeer.peer:type_name -> routevpn.agent.v1.Peer
 	8,  // 10: routevpn.agent.v1.Reconcile.desired:type_name -> routevpn.agent.v1.Peer
 	0,  // 11: routevpn.agent.v1.CommandResult.status:type_name -> routevpn.agent.v1.CommandStatus
@@ -2816,38 +3061,40 @@ var file_routevpn_agent_v1_agent_proto_depIdxs = []int32{
 	23, // 20: routevpn.agent.v1.Event.peer_drift:type_name -> routevpn.agent.v1.PeerDrift
 	24, // 21: routevpn.agent.v1.Event.peer_usage:type_name -> routevpn.agent.v1.PeerUsage
 	21, // 22: routevpn.agent.v1.PeerHandshakes.handshakes:type_name -> routevpn.agent.v1.PeerHandshake
-	37, // 23: routevpn.agent.v1.PeerHandshake.latest_handshake:type_name -> google.protobuf.Timestamp
+	39, // 23: routevpn.agent.v1.PeerHandshake.latest_handshake:type_name -> google.protobuf.Timestamp
 	25, // 24: routevpn.agent.v1.PeerUsage.samples:type_name -> routevpn.agent.v1.PeerUsageSample
-	37, // 25: routevpn.agent.v1.PeerUsageSample.observed_at:type_name -> google.protobuf.Timestamp
+	39, // 25: routevpn.agent.v1.PeerUsageSample.observed_at:type_name -> google.protobuf.Timestamp
 	30, // 26: routevpn.agent.v1.RegisterNodeResponse.certificate:type_name -> routevpn.agent.v1.IssuedCertificate
-	38, // 27: routevpn.agent.v1.RegisterNodeResponse.heartbeat_interval:type_name -> google.protobuf.Duration
+	40, // 27: routevpn.agent.v1.RegisterNodeResponse.heartbeat_interval:type_name -> google.protobuf.Duration
 	30, // 28: routevpn.agent.v1.RenewCertificateResponse.certificate:type_name -> routevpn.agent.v1.IssuedCertificate
-	37, // 29: routevpn.agent.v1.IssuedCertificate.not_after:type_name -> google.protobuf.Timestamp
-	37, // 30: routevpn.agent.v1.IssuedCertificate.renew_after:type_name -> google.protobuf.Timestamp
+	39, // 29: routevpn.agent.v1.IssuedCertificate.not_after:type_name -> google.protobuf.Timestamp
+	39, // 30: routevpn.agent.v1.IssuedCertificate.renew_after:type_name -> google.protobuf.Timestamp
 	1,  // 31: routevpn.agent.v1.HeartbeatRequest.engine_status:type_name -> routevpn.agent.v1.EngineStatus
-	33, // 32: routevpn.agent.v1.HeartbeatRequest.metrics:type_name -> routevpn.agent.v1.NodeMetrics
-	32, // 33: routevpn.agent.v1.HeartbeatRequest.engine:type_name -> routevpn.agent.v1.EngineInfo
-	32, // 34: routevpn.agent.v1.HeartbeatRequest.engines:type_name -> routevpn.agent.v1.EngineInfo
-	38, // 35: routevpn.agent.v1.HeartbeatRequest.previous_round_trip:type_name -> google.protobuf.Duration
-	36, // 36: routevpn.agent.v1.EngineInfo.params:type_name -> routevpn.agent.v1.EngineInfo.ParamsEntry
-	37, // 37: routevpn.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
-	38, // 38: routevpn.agent.v1.HeartbeatResponse.heartbeat_interval:type_name -> google.protobuf.Duration
-	2,  // 39: routevpn.agent.v1.HeartbeatResponse.admin_state:type_name -> routevpn.agent.v1.AdminState
-	3,  // 40: routevpn.agent.v1.HeartbeatResponse.health:type_name -> routevpn.agent.v1.HealthState
-	37, // 41: routevpn.agent.v1.HeartbeatResponse.certificate_renew_after:type_name -> google.protobuf.Timestamp
-	26, // 42: routevpn.agent.v1.AgentService.RegisterNode:input_type -> routevpn.agent.v1.RegisterNodeRequest
-	28, // 43: routevpn.agent.v1.AgentService.RenewCertificate:input_type -> routevpn.agent.v1.RenewCertificateRequest
-	31, // 44: routevpn.agent.v1.AgentService.Heartbeat:input_type -> routevpn.agent.v1.HeartbeatRequest
-	4,  // 45: routevpn.agent.v1.AgentService.Connect:input_type -> routevpn.agent.v1.ConnectRequest
-	27, // 46: routevpn.agent.v1.AgentService.RegisterNode:output_type -> routevpn.agent.v1.RegisterNodeResponse
-	29, // 47: routevpn.agent.v1.AgentService.RenewCertificate:output_type -> routevpn.agent.v1.RenewCertificateResponse
-	34, // 48: routevpn.agent.v1.AgentService.Heartbeat:output_type -> routevpn.agent.v1.HeartbeatResponse
-	5,  // 49: routevpn.agent.v1.AgentService.Connect:output_type -> routevpn.agent.v1.ConnectResponse
-	46, // [46:50] is the sub-list for method output_type
-	42, // [42:46] is the sub-list for method input_type
-	42, // [42:42] is the sub-list for extension type_name
-	42, // [42:42] is the sub-list for extension extendee
-	0,  // [0:42] is the sub-list for field type_name
+	34, // 32: routevpn.agent.v1.HeartbeatRequest.metrics:type_name -> routevpn.agent.v1.NodeMetrics
+	33, // 33: routevpn.agent.v1.HeartbeatRequest.engine:type_name -> routevpn.agent.v1.EngineInfo
+	33, // 34: routevpn.agent.v1.HeartbeatRequest.engines:type_name -> routevpn.agent.v1.EngineInfo
+	40, // 35: routevpn.agent.v1.HeartbeatRequest.previous_round_trip:type_name -> google.protobuf.Duration
+	32, // 36: routevpn.agent.v1.HeartbeatRequest.host_info:type_name -> routevpn.agent.v1.HostInfo
+	38, // 37: routevpn.agent.v1.EngineInfo.params:type_name -> routevpn.agent.v1.EngineInfo.ParamsEntry
+	35, // 38: routevpn.agent.v1.NodeMetrics.host:type_name -> routevpn.agent.v1.HostMetrics
+	39, // 39: routevpn.agent.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	40, // 40: routevpn.agent.v1.HeartbeatResponse.heartbeat_interval:type_name -> google.protobuf.Duration
+	2,  // 41: routevpn.agent.v1.HeartbeatResponse.admin_state:type_name -> routevpn.agent.v1.AdminState
+	3,  // 42: routevpn.agent.v1.HeartbeatResponse.health:type_name -> routevpn.agent.v1.HealthState
+	39, // 43: routevpn.agent.v1.HeartbeatResponse.certificate_renew_after:type_name -> google.protobuf.Timestamp
+	26, // 44: routevpn.agent.v1.AgentService.RegisterNode:input_type -> routevpn.agent.v1.RegisterNodeRequest
+	28, // 45: routevpn.agent.v1.AgentService.RenewCertificate:input_type -> routevpn.agent.v1.RenewCertificateRequest
+	31, // 46: routevpn.agent.v1.AgentService.Heartbeat:input_type -> routevpn.agent.v1.HeartbeatRequest
+	4,  // 47: routevpn.agent.v1.AgentService.Connect:input_type -> routevpn.agent.v1.ConnectRequest
+	27, // 48: routevpn.agent.v1.AgentService.RegisterNode:output_type -> routevpn.agent.v1.RegisterNodeResponse
+	29, // 49: routevpn.agent.v1.AgentService.RenewCertificate:output_type -> routevpn.agent.v1.RenewCertificateResponse
+	36, // 50: routevpn.agent.v1.AgentService.Heartbeat:output_type -> routevpn.agent.v1.HeartbeatResponse
+	5,  // 51: routevpn.agent.v1.AgentService.Connect:output_type -> routevpn.agent.v1.ConnectResponse
+	48, // [48:52] is the sub-list for method output_type
+	44, // [44:48] is the sub-list for method input_type
+	44, // [44:44] is the sub-list for extension type_name
+	44, // [44:44] is the sub-list for extension extendee
+	0,  // [0:44] is the sub-list for field type_name
 }
 
 func init() { file_routevpn_agent_v1_agent_proto_init() }
@@ -2885,7 +3132,7 @@ func file_routevpn_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_routevpn_agent_v1_agent_proto_rawDesc), len(file_routevpn_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   33,
+			NumMessages:   35,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

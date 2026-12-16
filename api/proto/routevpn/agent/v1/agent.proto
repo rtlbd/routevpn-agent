@@ -358,6 +358,30 @@ message HeartbeatRequest {
   // At most 60 s. The Core shows it as the node's latency; an Agent that
   // never sets it keeps working (the latency then shows as unknown).
   google.protobuf.Duration previous_round_trip = 9;
+  // Facts about the node's host and its software, for operators. Unset by
+  // Agents before 0.1.3; the Core then shows them as unknown. Sent with
+  // every heartbeat; the Core keeps the latest.
+  HostInfo host_info = 10;
+}
+
+// HostInfo describes the node's host. Every string is at most 200
+// characters of printable text; empty means unknown.
+message HostInfo {
+  // The operating system, e.g. "Ubuntu 24.04.3 LTS" (PRETTY_NAME of
+  // os-release).
+  string os_name = 1;
+  // The kernel release, e.g. "6.8.0-79-generic" (uname -r).
+  string kernel_release = 2;
+  // The machine architecture, e.g. "x86_64" or "aarch64" (uname -m).
+  string architecture = 3;
+  // The CPU model, e.g. "AMD EPYC 7543 32-Core Processor".
+  string cpu_model = 4;
+  // Logical CPUs online, at most 4096; 0 means unknown.
+  uint32 cpu_cores = 5;
+  // The 3x-ui panel version, e.g. "3.12.0".
+  string panel_version = 6;
+  // The Xray core version the panel runs, e.g. "25.9.11".
+  string xray_version = 7;
 }
 
 // EngineInfo describes the VPN engine clients connect to.
@@ -393,12 +417,34 @@ message NodeMetrics {
   double cpu_percent = 1;
   uint64 memory_used_bytes = 2;
   uint64 memory_total_bytes = 3;
-  // Network throughput of the VPN interface over the last interval.
+  // Network throughput of the host over the last interval: every
+  // interface but loopback. (The AmneziaWG engine of 3x-ui runs in
+  // userspace and has no interface of its own, so VPN traffic is part of
+  // this figure and is not measured separately.)
   uint64 rx_bytes_per_second = 4;
   uint64 tx_bytes_per_second = 5;
   // Peers currently configured in the engine.
   uint32 active_peers = 6;
   uint64 uptime_seconds = 7;
+  // Load, swap and disk of the host. Unset by Agents before 0.1.3, and
+  // when the Agent could not read all of them.
+  HostMetrics host = 8;
+}
+
+// HostMetrics is the host's load, swap and root filesystem.
+message HostMetrics {
+  // Load averages over 1, 5 and 15 minutes (/proc/loadavg), 0 to 10000.
+  double load_1m = 1;
+  double load_5m = 2;
+  double load_15m = 3;
+  // Swap in use and in total; both 0 without swap.
+  uint64 swap_used_bytes = 4;
+  uint64 swap_total_bytes = 5;
+  // The root filesystem ("/"), as df shows it: used bytes, and the total
+  // the system can use (used plus available to unprivileged users; space
+  // reserved for root is left out). Total is above 0.
+  uint64 disk_used_bytes = 6;
+  uint64 disk_total_bytes = 7;
 }
 
 // AdminState is the operator-controlled state of a node.
