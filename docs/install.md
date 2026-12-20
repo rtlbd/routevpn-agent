@@ -285,7 +285,8 @@ holds no other AmneziaWG interface's socket. Then:
    Agent's user `routevpn-agent` to `routevpn-uapi`;
 2. installs, each through a temporary file and a rename and only when it
    differs: `/usr/local/libexec/routevpn/amneziawg-go` (root, 0755) and
-   `amneziawg-go.version` (tag and commit), the helper
+   `amneziawg-go.version` (tag and commit; the Agent reports the tag in
+   its heartbeats), the helper
    `/usr/local/libexec/routevpn/routevpn-awg-helper`, the units
    `/etc/systemd/system/routevpn-awg@.service` and
    `routevpn-netbase.service`, `/usr/lib/tmpfiles.d/routevpn-awg.conf`

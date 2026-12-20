@@ -79,7 +79,7 @@ var keys = map[string]bool{
 	"STATE_DIR": true, "LOG_LEVEL": true,
 	"HANDSHAKE_INTERVAL": true, "USAGE_INTERVAL": true, "DRIFT_INTERVAL": true, "XUI_TIMEOUT": true, "BATCH_WINDOW": true,
 	"ENGINE_BACKEND": true, "AWG_ENGINES": true, "AWG_CONF_DIR": true, "AWG_SOCKET_DIR": true, "AWG_ENGINE_USER": true,
-	"AWG_UAPI_GROUP": true, "AWG_BATCH_SIZE": true, "AWG_UAPI_TIMEOUT": true,
+	"AWG_UAPI_GROUP": true, "AWG_BATCH_SIZE": true, "AWG_UAPI_TIMEOUT": true, "AWG_VERSION_FILE": true,
 }
 
 // Load reads and validates the file at path.

@@ -382,6 +382,13 @@ message HostInfo {
   string panel_version = 6;
   // The Xray core version the panel runs, e.g. "25.9.11".
   string xray_version = 7;
+  // The engine backend the Agent drives: "xui" (3x-ui) or "awg" (direct
+  // AmneziaWG engines, ADR-0048); empty from Agents before it was added.
+  string engine_backend = 8;
+  // With engine_backend "awg": the pinned amneziawg-go release the node
+  // runs, e.g. "3.1.20261116" (the install's version file); empty when
+  // unknown or with "xui".
+  string awg_version = 9;
 }
 
 // EngineInfo describes the VPN engine clients connect to.

@@ -36,6 +36,10 @@ const (
 	MaxAWGMTU            = 1420
 	// MaxAWGEngines is the most engine interfaces (rvawg0..rvawg15).
 	MaxAWGEngines = 16
+
+	// DefaultAWGVersionFile is the file install.sh writes beside the
+	// engine binary ($AWG_BIN.version): "<tag> <commit>\n".
+	DefaultAWGVersionFile = "/usr/local/libexec/routevpn/amneziawg-go.version"
 )
 
 // AWGFleetIPv4 is the phase 1 fleet range: the node's network baseline
@@ -57,6 +61,9 @@ type AWGConfig struct {
 	EngineUser string
 	UAPIGroup  string
 	BatchSize  int
+	// VersionFile names the pinned engine release (install.sh's
+	// "<tag> <commit>" line); the heartbeat reports its tag.
+	VersionFile string
 	// UAPITimeout bounds one engine (UAPI) operation.
 	UAPITimeout time.Duration
 }
@@ -77,11 +84,12 @@ type AWGEngine struct {
 // awgFromValues reads the AWG_* keys but AWG_UAPI_TIMEOUT (FromValues).
 func awgFromValues(get func(k, def string) string, errs []error) (AWGConfig, []error) {
 	a := AWGConfig{
-		ConfDir:    get("AWG_CONF_DIR", DefaultAWGConfDir),
-		SocketDir:  get("AWG_SOCKET_DIR", DefaultAWGSocketDir),
-		EngineUser: get("AWG_ENGINE_USER", DefaultAWGEngineUser),
-		UAPIGroup:  get("AWG_UAPI_GROUP", DefaultAWGUAPIGroup),
-		BatchSize:  DefaultAWGBatchSize,
+		ConfDir:     get("AWG_CONF_DIR", DefaultAWGConfDir),
+		SocketDir:   get("AWG_SOCKET_DIR", DefaultAWGSocketDir),
+		EngineUser:  get("AWG_ENGINE_USER", DefaultAWGEngineUser),
+		UAPIGroup:   get("AWG_UAPI_GROUP", DefaultAWGUAPIGroup),
+		BatchSize:   DefaultAWGBatchSize,
+		VersionFile: get("AWG_VERSION_FILE", DefaultAWGVersionFile),
 	}
 	if s := get("AWG_ENGINES", ""); s == "" {
 		errs = append(errs, errors.New("AWG_ENGINES: required with ENGINE_BACKEND=awg (id=rvawgN,...)"))
@@ -90,7 +98,7 @@ func awgFromValues(get func(k, def string) string, errs []error) (AWGConfig, []e
 	} else {
 		a.Engines = e
 	}
-	for _, kv := range [][2]string{{"AWG_CONF_DIR", a.ConfDir}, {"AWG_SOCKET_DIR", a.SocketDir}} {
+	for _, kv := range [][2]string{{"AWG_CONF_DIR", a.ConfDir}, {"AWG_SOCKET_DIR", a.SocketDir}, {"AWG_VERSION_FILE", a.VersionFile}} {
 		if !strings.HasPrefix(kv[1], "/") || filepath.Clean(kv[1]) != kv[1] {
 			errs = append(errs, fmt.Errorf("%s: must be a clean absolute path", kv[0]))
 		}

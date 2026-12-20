@@ -2273,7 +2273,14 @@ type HostInfo struct {
 	// The 3x-ui panel version, e.g. "3.12.0".
 	PanelVersion string `protobuf:"bytes,6,opt,name=panel_version,json=panelVersion,proto3" json:"panel_version,omitempty"`
 	// The Xray core version the panel runs, e.g. "25.9.11".
-	XrayVersion   string `protobuf:"bytes,7,opt,name=xray_version,json=xrayVersion,proto3" json:"xray_version,omitempty"`
+	XrayVersion string `protobuf:"bytes,7,opt,name=xray_version,json=xrayVersion,proto3" json:"xray_version,omitempty"`
+	// The engine backend the Agent drives: "xui" (3x-ui) or "awg" (direct
+	// AmneziaWG engines, ADR-0048); empty from Agents before it was added.
+	EngineBackend string `protobuf:"bytes,8,opt,name=engine_backend,json=engineBackend,proto3" json:"engine_backend,omitempty"`
+	// With engine_backend "awg": the pinned amneziawg-go release the node
+	// runs, e.g. "3.1.20261116" (the install's version file); empty when
+	// unknown or with "xui".
+	AwgVersion    string `protobuf:"bytes,9,opt,name=awg_version,json=awgVersion,proto3" json:"awg_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2353,6 +2360,20 @@ func (x *HostInfo) GetPanelVersion() string {
 func (x *HostInfo) GetXrayVersion() string {
 	if x != nil {
 		return x.XrayVersion
+	}
+	return ""
+}
+
+func (x *HostInfo) GetEngineBackend() string {
+	if x != nil {
+		return x.EngineBackend
+	}
+	return ""
+}
+
+func (x *HostInfo) GetAwgVersion() string {
+	if x != nil {
+		return x.AwgVersion
 	}
 	return ""
 }
@@ -2900,7 +2921,7 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\x12sealing_public_key\x18\b \x01(\fR\x10sealingPublicKey\x12I\n" +
 	"\x13previous_round_trip\x18\t \x01(\v2\x19.google.protobuf.DurationR\x11previousRoundTrip\x128\n" +
 	"\thost_info\x18\n" +
-	" \x01(\v2\x1b.routevpn.agent.v1.HostInfoR\bhostInfo\"\xf0\x01\n" +
+	" \x01(\v2\x1b.routevpn.agent.v1.HostInfoR\bhostInfo\"\xb8\x02\n" +
 	"\bHostInfo\x12\x17\n" +
 	"\aos_name\x18\x01 \x01(\tR\x06osName\x12%\n" +
 	"\x0ekernel_release\x18\x02 \x01(\tR\rkernelRelease\x12\"\n" +
@@ -2908,7 +2929,10 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\tcpu_model\x18\x04 \x01(\tR\bcpuModel\x12\x1b\n" +
 	"\tcpu_cores\x18\x05 \x01(\rR\bcpuCores\x12#\n" +
 	"\rpanel_version\x18\x06 \x01(\tR\fpanelVersion\x12!\n" +
-	"\fxray_version\x18\a \x01(\tR\vxrayVersion\"\xca\x02\n" +
+	"\fxray_version\x18\a \x01(\tR\vxrayVersion\x12%\n" +
+	"\x0eengine_backend\x18\b \x01(\tR\rengineBackend\x12\x1f\n" +
+	"\vawg_version\x18\t \x01(\tR\n" +
+	"awgVersion\"\xca\x02\n" +
 	"\n" +
 	"EngineInfo\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12*\n" +

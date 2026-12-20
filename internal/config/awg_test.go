@@ -26,24 +26,28 @@ func TestAWGDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := AWGConfig{Engines: []AWGEngine{{ID: "default", Interface: "rvawg0", InboundID: 1}}, ConfDir: "/etc/routevpn-agent/awg",
-		SocketDir: "/run/amneziawg", EngineUser: "routevpn-awg", UAPIGroup: "routevpn-uapi", BatchSize: 256, UAPITimeout: 30 * time.Second}
+		SocketDir: "/run/amneziawg", EngineUser: "routevpn-awg", UAPIGroup: "routevpn-uapi", BatchSize: 256, UAPITimeout: 30 * time.Second,
+		VersionFile: "/usr/local/libexec/routevpn/amneziawg-go.version"}
 	if c.EngineBackend != BackendAWG || c.BatchWindow != 0 || c.XUIURL != "" || c.XUITokenFile != "" || c.Engines != nil {
 		t.Fatalf("config %+v", c)
 	}
 	if len(c.AWG.Engines) != 1 || c.AWG.Engines[0] != want.Engines[0] || c.AWG.ConfDir != want.ConfDir || c.AWG.SocketDir != want.SocketDir ||
-		c.AWG.EngineUser != want.EngineUser || c.AWG.UAPIGroup != want.UAPIGroup || c.AWG.BatchSize != 256 || c.AWG.UAPITimeout != want.UAPITimeout {
+		c.AWG.EngineUser != want.EngineUser || c.AWG.UAPIGroup != want.UAPIGroup || c.AWG.BatchSize != 256 || c.AWG.UAPITimeout != want.UAPITimeout ||
+		c.AWG.VersionFile != want.VersionFile {
 		t.Fatalf("AWG %+v", c.AWG)
 	}
 }
 
 func TestAWGAllSet(t *testing.T) {
 	c, err := FromValues(awgMinimal("AWG_ENGINES", "a=rvawg3, b=rvawg15", "AWG_CONF_DIR", "/srv/awg", "AWG_SOCKET_DIR", "/run/x",
-		"AWG_ENGINE_USER", "eng", "AWG_UAPI_GROUP", "uapi", "AWG_BATCH_SIZE", "1000", "AWG_UAPI_TIMEOUT", "2m", "BATCH_WINDOW", "250ms"))
+		"AWG_ENGINE_USER", "eng", "AWG_UAPI_GROUP", "uapi", "AWG_BATCH_SIZE", "1000", "AWG_UAPI_TIMEOUT", "2m", "BATCH_WINDOW", "250ms",
+		"AWG_VERSION_FILE", "/opt/awg/amneziawg-go.version"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c.BatchWindow != 250*time.Millisecond || c.AWG.BatchSize != 1000 || c.AWG.UAPITimeout != 2*time.Minute ||
-		c.AWG.ConfDir != "/srv/awg" || c.AWG.SocketDir != "/run/x" || c.AWG.EngineUser != "eng" || c.AWG.UAPIGroup != "uapi" {
+		c.AWG.ConfDir != "/srv/awg" || c.AWG.SocketDir != "/run/x" || c.AWG.EngineUser != "eng" || c.AWG.UAPIGroup != "uapi" ||
+		c.AWG.VersionFile != "/opt/awg/amneziawg-go.version" {
 		t.Fatalf("%+v", c.AWG)
 	}
 	if e := c.AWG.Engines; len(e) != 2 || e[1] != (AWGEngine{ID: "b", Interface: "rvawg15", InboundID: 2}) {
@@ -76,6 +80,9 @@ func TestBackendErrors(t *testing.T) {
 		{"timeout high", awgMinimal("AWG_UAPI_TIMEOUT", "3m"), []string{"AWG_UAPI_TIMEOUT"}},
 		{"relative dir", awgMinimal("AWG_CONF_DIR", "etc/awg"), []string{"AWG_CONF_DIR: must be a clean absolute path"}},
 		{"unclean dir", awgMinimal("AWG_SOCKET_DIR", "/run/../tmp"), []string{"AWG_SOCKET_DIR"}},
+		{"relative version file", awgMinimal("AWG_VERSION_FILE", "amneziawg-go.version"), []string{"AWG_VERSION_FILE: must be a clean absolute path"}},
+		{"unclean version file", awgMinimal("AWG_VERSION_FILE", "/usr/local/../x.version"), []string{"AWG_VERSION_FILE"}},
+		{"version file on xui", with("AWG_VERSION_FILE", "/x.version"), []string{"AWG_VERSION_FILE: only with ENGINE_BACKEND=awg"}},
 		{"root user", awgMinimal("AWG_ENGINE_USER", "root"), []string{"must not run as root"}},
 		{"bad group", awgMinimal("AWG_UAPI_GROUP", "a b"), []string{"AWG_UAPI_GROUP"}},
 		{"batch window", awgMinimal("BATCH_WINDOW", "6s"), []string{"BATCH_WINDOW"}},

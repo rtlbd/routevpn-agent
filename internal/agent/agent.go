@@ -106,6 +106,8 @@ type Agent struct {
 	// instances and engineRetry belong to startLocal and the watch loop.
 	instances   map[string]string
 	engineRetry map[string]*retryState
+	// awgVersion reads AWG_VERSION_FILE for the heartbeat (awgversion.go).
+	awgVersion *awgVersionFile
 }
 
 // New returns an Agent.
@@ -123,6 +125,7 @@ func New(o Options) *Agent {
 	a.proc.clock, a.proc.jitter = o.Now, randomJitter
 	if o.Config != nil && o.Config.EngineBackend == config.BackendAWG {
 		a.awg, a.proc.awg, a.proc.local = true, true, o.Local
+		a.awgVersion = &awgVersionFile{path: o.Config.AWG.VersionFile, log: o.Log}
 	}
 	return a
 }
@@ -382,15 +385,20 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 }
 
 // hostInfo describes the host for the Core's node page: what the sampler
-// reads, and the panel's versions when the panel was read. Texts are made
-// printable and cut to the Core's limit.
+// reads, the panel's versions when the panel was read, and the engine
+// backend (always, also while the engine is down) with, for "awg", the
+// pinned amneziawg-go release from AWG_VERSION_FILE ("" when unknown).
+// Texts are made printable and cut to the Core's limit.
 func (a *Agent) hostInfo(v *engine.View) *agentv1.HostInfo {
 	i := a.o.Sampler.Info()
 	text := func(s string) string { return strings.TrimSpace(truncate(strings.TrimSpace(printable(s)), 200)) }
 	h := &agentv1.HostInfo{OsName: text(i.OSName), KernelRelease: text(i.KernelRelease), Architecture: text(i.Architecture),
-		CpuModel: text(i.CPUModel), CpuCores: min(i.CPUCores, 4096)}
+		CpuModel: text(i.CPUModel), CpuCores: min(i.CPUCores, 4096), EngineBackend: config.BackendXUI}
 	if v != nil {
 		h.PanelVersion, h.XrayVersion = text(v.PanelVersion), text(v.XrayVersion)
+	}
+	if a.awg {
+		h.EngineBackend, h.AwgVersion = config.BackendAWG, text(a.awgVersion.get())
 	}
 	return h
 }

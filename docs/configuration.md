@@ -42,6 +42,7 @@ mixed file is a mistake), and `XUI_URL` is not required; with the default
 | `AWG_UAPI_GROUP` | `routevpn-uapi` | The group that may use the sockets (the Agent's user is its only member); resolved to its gid at start. |
 | `AWG_BATCH_SIZE` | `256` | Most peers in one UAPI `set` (1–1000). |
 | `AWG_UAPI_TIMEOUT` | `30s` | Timeout of one UAPI operation (1s–2m). |
+| `AWG_VERSION_FILE` | `/usr/local/libexec/routevpn/amneziawg-go.version` | The version file `install.sh` writes beside the engine binary (`<tag> <commit>`). Every heartbeat reports the tag without its `v` (`host_info.awg_version`, e.g. `3.1.20261116`), never the commit; the file is read again when its size or modification time changes. Missing, unreadable, malformed or above 512 bytes: the version is reported empty, logged once, and the heartbeat is sent as usual. Clean absolute path. |
 | `BATCH_WINDOW` | `0` on awg | Unset on awg it is `0`: a peer change costs no session reset, so commands are applied at once; commands already queued are still applied together. An explicit value (0–5s) is honoured. |
 
 Per engine, `AWG_CONF_DIR/<interface>.conf` (root:root 0644, written by
