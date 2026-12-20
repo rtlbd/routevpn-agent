@@ -6,20 +6,21 @@
 # amneziawg-go Dockerfile builds. The test brings the Core's client
 # configuration up with awg-quick exactly as a Linux customer would.
 #
-# amneziawg-go is built here with the host's Go (as the Agent is); the
-# tools are compiled in the image, which needs apt for its packages.
+# Both pins are in pins.sh. amneziawg-go is built by build-engine.sh, as
+# the release builds the node's engine (tag and commit asserted, go mod
+# verify, the pinned toolchain, CGO_ENABLED=0 -trimpath -buildvcs=false);
+# the tools are compiled in the image, which needs apt for its packages.
 #
 # A container has no resolvconf of its own (Ubuntu desktops use
 # systemd-resolved's), so the image has a stand-in that records the DNS
 # servers awg-quick hands it in /run/resolvconf-<interface>; the test checks
 # them there. Applying them is the operating system's part, not the client's.
 set -eu
-GO_TAG=v3.1.20261116
-GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
-TOOLS_TAG=v3.1.20260812
-TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
-image=routevpn-agent-awg-client-test:$GO_TAG
 cd "$(dirname "$0")/../.."
+# shellcheck source=test/awg/pins.sh
+. test/awg/pins.sh
+image=routevpn-agent-awg-client-test:$AWG_GO_TAG
+arch=$(go env GOARCH)
 mkdir -p .e2e-work
 work=$(mktemp -d "$PWD/.e2e-work/awg.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -28,10 +29,10 @@ fetch() { # repository tag commit directory
   git -c advice.detachedHead=false clone -q --depth 1 --branch "$2" "https://github.com/amnezia-vpn/$1" "$4" >&2
   [ "$(git -C "$4" rev-parse HEAD)" = "$3" ] || { echo "$1 $2 is not commit $3" >&2; exit 1; }
 }
-echo "fetching amneziawg-go $GO_TAG and amneziawg-tools $TOOLS_TAG" >&2
-fetch amneziawg-go "$GO_TAG" "$GO_COMMIT" "$work/go"
-fetch amneziawg-tools "$TOOLS_TAG" "$TOOLS_COMMIT" "$work/ctx/tools"
-(cd "$work/go" && go mod verify >&2 && CGO_ENABLED=0 go build -trimpath -o "$work/ctx/amneziawg-go" .)
+echo "fetching amneziawg-tools $AWG_TOOLS_TAG" >&2
+fetch amneziawg-tools "$AWG_TOOLS_TAG" "$AWG_TOOLS_COMMIT" "$work/ctx/tools"
+test/awg/build-engine.sh "$work/go" "$arch" >&2
+mv "$work/go/amneziawg-go-linux-$arch" "$work/ctx/amneziawg-go"
 cat > "$work/ctx/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

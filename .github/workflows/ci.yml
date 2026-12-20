@@ -2,7 +2,9 @@
 # staticcheck, golangci-lint, govulncheck, go.mod tidiness, generated code,
 # shellcheck, unit tests with the race detector, the integration tests
 # against the official 3x-ui v3.12.0 release (downloaded, sha256-checked),
-# and the release-files image built and checked (not pushed).
+# the Phase 1 gate on the pinned AmneziaWG engine (make test-awg: its
+# reproducible build against deploy/engine.lock, then the gate in
+# containers), and the release-files image built and checked (not pushed).
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["ubuntu-latest"] (GitHub-hosted), like routevpn-core's CI. The
@@ -47,17 +49,23 @@ jobs:
       - run: make tidy-check
       - run: make proto-check
       - run: make shellcheck
-      - name: systemd unit
-        # Only findings about this unit count (the runner's own units print
-        # warnings too), and the binary is not installed on the runner.
+      - name: install.sh pins the engine build in deploy/engine.lock
+        run: sh deploy/check-engine-lock.sh
+      - name: systemd units
+        # Only findings about these units count (the runner's own units print
+        # warnings too), and their binaries are not installed on the runner.
+        # make test-awg verifies the awg units again in the Debian 13 image,
+        # with the binaries in place.
         run: |
           if ! command -v systemd-analyze >/dev/null; then
-            echo "::warning::systemd-analyze is not installed on this runner: the unit was not verified"
+            echo "::warning::systemd-analyze is not installed on this runner: the units were not verified"
             exit 0
           fi
-          out=$(systemd-analyze verify --man=no deploy/routevpn-agent.service 2>&1 || true)
+          out=$(systemd-analyze verify --man=no deploy/routevpn-agent.service deploy/routevpn-netbase.service deploy/routevpn-awg@.service 2>&1 || true)
           printf '%s\n' "$out"
-          ! printf '%s\n' "$out" | grep 'routevpn-agent' | grep -v 'Command /usr/local/bin/routevpn-agent is not executable' | grep -q .
+          ! printf '%s\n' "$out" | grep -E 'routevpn-(agent|awg|netbase)' |
+            grep -v -e 'Command /usr/local/bin/routevpn-agent is not executable' \
+              -e 'Command /usr/local/libexec/routevpn/routevpn-awg-helper is not executable' | grep -q .
 
   vuln:
     name: govulncheck
@@ -71,6 +79,9 @@ jobs:
         with:
           go-version-file: go.mod
       - run: make vuln
+      # The engine release binaries, by their symbols (amneziawg-go is not
+      # a module of this repository).
+      - run: make engine-repro vuln-engine
 
   test:
     name: Unit tests (race detector)
@@ -98,6 +109,31 @@ jobs:
         with:
           go-version-file: go.mod
       - run: make test-xui
+
+  awg:
+    name: AmneziaWG engine (pinned)
+    runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      # S1: two builds (another path, an empty build cache) are identical and
+      # equal the sha256 values deploy/engine.lock pins.
+      - name: Reproducible engine build
+        run: make engine-repro
+      # The gate in containers (NET_ADMIN, /dev/net/tun): tests 2, 3, 4, 8
+      # (10,000 peers), 9 and 10 by raw UAPI and through the adapter, the
+      # adapter's integration tests, test 7's container part, the unit files
+      # (systemd-analyze in Debian 13) and the log check (docs/testing.md).
+      - name: make test-awg
+        run: make test-awg
+      - name: Measurements
+        if: always()
+        run: cat .e2e-work/awg-gate-results.json 2>/dev/null || echo "no measurements"
 
   release-image:
     name: Release-files image

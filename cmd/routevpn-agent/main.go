@@ -188,6 +188,9 @@ func securePanel(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := xuiOnly(cfg, "secure-panel"); err != nil {
+		return err
+	}
 	c, err := panelClient(cfg)
 	if err != nil {
 		return err
@@ -228,6 +231,9 @@ func createInbound(args []string) error {
 	}
 	cfg, err := config.Load(*path)
 	if err != nil {
+		return err
+	}
+	if err := xuiOnly(cfg, "create-inbound"); err != nil {
 		return err
 	}
 	c, err := panelClient(cfg)
@@ -360,34 +366,10 @@ func check(args []string) error {
 	}
 	c.ok("%s", *path)
 
-	fmt.Println("3x-ui")
-	if client, err := panelClient(cfg); err != nil {
-		c.fail("%v", err)
+	if cfg.EngineBackend == config.BackendAWG {
+		checkAWG(c, cfg)
 	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		v, err := engine.NewXUI(client, cfg.Engines).Inspect(ctx)
-		cancel()
-		switch {
-		case err != nil:
-			c.fail("%v", err)
-		case v.Fatal != "":
-			c.fail("%s", v.Fatal)
-		default:
-			c.ok("panel %s reachable, version %s, settings safe", cfg.XUIURL, xui.SupportedVersion)
-			for _, e := range v.EngineList() {
-				v6 := "no IPv6"
-				if e.HasIPv6() {
-					v6 = e.IPv6.String()
-				}
-				c.ok("engine %q: inbound port %d, %s, %s", e.ID, e.ListenPort, e.IPv4, v6)
-			}
-			for _, p := range v.Problems {
-				c.warn("%s", p)
-			}
-			if len(v.Engines) == 0 {
-				c.fail("no usable engine")
-			}
-		}
+		checkXUI(c, cfg)
 	}
 
 	fmt.Println("Core")
@@ -423,6 +405,69 @@ func check(args []string) error {
 	return nil
 }
 
+// checkAWG checks the direct engine's configuration, its users and its
+// sockets. It does not speak to the engines: that needs agent.db, which
+// the running Agent holds locked.
+func checkAWG(c *checker, cfg *config.Config) {
+	fmt.Println("AmneziaWG engines")
+	if err := config.LoadAWGEngines(cfg); err != nil {
+		c.fail("%v", err)
+		return
+	}
+	uid, gid, err := resolveAWGIDs(cfg.AWG.EngineUser, cfg.AWG.UAPIGroup, systemIDs())
+	if err != nil {
+		c.fail("%v", err)
+	} else {
+		c.ok("engine user %s (uid %d), UAPI group %s (gid %d)", cfg.AWG.EngineUser, uid, cfg.AWG.UAPIGroup, gid)
+	}
+	for _, e := range cfg.AWG.Engines {
+		v6 := "no IPv6"
+		if e.IPv6.IsValid() {
+			v6 = e.IPv6.String()
+		}
+		c.ok("engine %q: %s, UDP port %d, %s, %s, MTU %d", e.ID, e.Interface, e.ListenPort, e.IPv4, v6, e.MTU)
+		sock := filepath.Join(cfg.AWG.SocketDir, e.Interface+".sock")
+		if fi, err := os.Lstat(sock); err != nil {
+			c.fail("engine %q: no UAPI socket %s (is routevpn-awg@%s running?)", e.ID, sock, e.Interface)
+		} else if fi.Mode().Type() != os.ModeSocket {
+			c.fail("engine %q: %s is not a socket", e.ID, sock)
+		}
+	}
+}
+
+// checkXUI checks the 3x-ui panel and its engines.
+func checkXUI(c *checker, cfg *config.Config) {
+	fmt.Println("3x-ui")
+	if client, err := panelClient(cfg); err != nil {
+		c.fail("%v", err)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		v, err := engine.NewXUI(client, cfg.Engines).Inspect(ctx)
+		cancel()
+		switch {
+		case err != nil:
+			c.fail("%v", err)
+		case v.Fatal != "":
+			c.fail("%s", v.Fatal)
+		default:
+			c.ok("panel %s reachable, version %s, settings safe", cfg.XUIURL, xui.SupportedVersion)
+			for _, e := range v.EngineList() {
+				v6 := "no IPv6"
+				if e.HasIPv6() {
+					v6 = e.IPv6.String()
+				}
+				c.ok("engine %q: inbound port %d, %s, %s", e.ID, e.ListenPort, e.IPv4, v6)
+			}
+			for _, p := range v.Problems {
+				c.warn("%s", p)
+			}
+			if len(v.Engines) == 0 {
+				c.fail("no usable engine")
+			}
+		}
+	}
+}
+
 func statusCmd(args []string) error {
 	fs, path := flags("status", args)
 	_ = fs.Parse(args)
@@ -444,6 +489,15 @@ func statusCmd(args []string) error {
 		fmt.Println("Sealing key: present (the Core manages the engines' keys and settings)")
 	} else {
 		fmt.Println("Sealing key: none yet (created when the Agent runs)")
+	}
+	if cfg.EngineBackend == config.BackendAWG {
+		if err := config.LoadAWGEngines(cfg); err != nil {
+			return err
+		}
+		for _, e := range cfg.AWG.Engines {
+			fmt.Printf("Engine:      %s (%s, port %d, %s)\n", e.ID, e.Interface, e.ListenPort, e.IPv4)
+		}
+		return nil
 	}
 	if client, err := panelClient(cfg); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -479,8 +533,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	client, err := panelClient(cfg)
-	if err != nil {
+	awg := cfg.EngineBackend == config.BackendAWG
+	var client *xui.Client
+	if awg {
+		if err := config.LoadAWGEngines(cfg); err != nil {
+			return err
+		}
+	} else if client, err = panelClient(cfg); err != nil {
 		return err
 	}
 	st, err := store.Open(cfg.StateDir+"/agent.db", 5*time.Second)
@@ -488,6 +547,19 @@ func run(args []string) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
+	var eng agent.Engine
+	var local agent.LocalEngine
+	if awg {
+		o, err := awgOptionsFrom(cfg, agent.NewDirectory(st), log, systemIDs())
+		if err != nil {
+			return err
+		}
+		if eng, local, err = newAWGEngine(o); err != nil {
+			return err
+		}
+	} else {
+		eng = engine.NewXUI(client, cfg.Engines)
+	}
 	// After the store: its lock keeps a second Agent from creating
 	// another sealing key at the same time.
 	seal, created, err := sealing.LoadOrCreate(cfg.StateDir)
@@ -500,11 +572,16 @@ func run(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	log.Info("routevpn-agent starting", slog.String("version", version), slog.String("node_id", node.NodeID),
-		slog.String("core", cfg.CoreAddr), slog.String("panel", cfg.XUIURL))
+	if awg {
+		log.Info("routevpn-agent starting", slog.String("version", version), slog.String("node_id", node.NodeID),
+			slog.String("core", cfg.CoreAddr), slog.String("engine", "amneziawg"), slog.Int("engines", len(cfg.AWG.Engines)))
+	} else {
+		log.Info("routevpn-agent starting", slog.String("version", version), slog.String("node_id", node.NodeID),
+			slog.String("core", cfg.CoreAddr), slog.String("panel", cfg.XUIURL))
+	}
 	a := agent.New(agent.Options{
 		Config: cfg, Node: node, Identity: id, Roots: roots, Store: st, Sealing: seal,
-		Engine: engine.NewXUI(client, cfg.Engines), Sampler: sysinfo.New(), Log: log, Version: version,
+		Engine: eng, Local: local, Sampler: sysinfo.New(), Log: log, Version: version,
 		Dial: func() (*gateway.Conn, error) {
 			return gateway.Dial(cfg.CoreAddr, identity.TLSConfig(roots, cfg.CoreServerName, id))
 		},

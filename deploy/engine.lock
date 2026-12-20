@@ -1,0 +1,32 @@
+# The amneziawg-go build that `install.sh --engine awg` installs
+# (/usr/local/libexec/routevpn/amneziawg-go). KEY=value lines only, read by
+# deploy/check-engine-lock.sh; never sourced.
+#
+# install.sh carries the same AWG_ENGINE_* lines verbatim (S2: the engine is
+# installed only when its sha256 equals both SHA256SUMS and the value pinned
+# here). `sh deploy/check-engine-lock.sh` fails when the two differ.
+#
+# The binaries are built by the release workflow from the tag, checked
+# against the commit, `go mod verify`, then for each architecture:
+#
+#   GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 GOOS=linux GOARCH=<arch> \
+#     go build -trimpath -buildvcs=false -o amneziawg-go-linux-<arch> .
+#
+# (no -ldflags, default GOAMD64/GOARM64). The build is reproducible: the
+# release workflow builds twice and must get exactly the sha256 below.
+#
+# Updating the engine: change TAG, COMMIT (and GO if the toolchain changes),
+# build both architectures with the command above, put the two sha256
+# values here, copy the five lines into install.sh unchanged, and run
+# `sh deploy/check-engine-lock.sh`. A new engine version is used only after
+# it passed `make test-awg` and the Phase 1 gate tests (docs/testing.md).
+#
+# The sha256 values below were computed on 2026-12-20 from the pinned
+# source (commit checked, `go mod verify` clean) with the command above,
+# twice per architecture with equal results. The release workflow's own
+# build must reproduce them; until it has, treat them as provisional.
+AWG_ENGINE_TAG=v3.1.20261116
+AWG_ENGINE_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
+AWG_ENGINE_GO=go1.27.5
+AWG_ENGINE_SHA256_amd64=29039421f66facb5acad936d20baedd3c6ab7de2a924f12be0e82ae6fcd5dfc5
+AWG_ENGINE_SHA256_arm64=5b6e3de976dcd95e54eabe26d4808873d6b8bf885a0629cdf809e626364a0dc8

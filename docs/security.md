@@ -92,6 +92,132 @@ trust points:
 `--open-firewall` only adds an allow rule for the inbound's UDP port to an
 active ufw or firewalld; it never enables a firewall or touches other rules.
 
+## AmneziaWG nodes
+
+`install.sh --engine awg` (Phase 1, Debian 13, [install.md](install.md#amneziawg-nodes-without-3x-ui-phase-1)).
+Requirement IDs are those of the Phase 1 contract; files are under
+`deploy/`.
+
+### The engine process (`routevpn-awg@.service`)
+
+- Its own system user `routevpn-awg` (no home, no login), **not** in
+  `routevpn-uapi`; the helper refuses to start it if it is.
+- `CAP_NET_ADMIN` only (bounding set and ambient): the engine creates its
+  TUN and must set its MTU. `NoNewPrivileges`, `ProtectSystem=strict` with
+  only `/run/amneziawg` writable (no `-`: a missing directory fails the
+  start), `ProtectHome`, `PrivateTmp`, `UMask=0077`, `KeyringMode=private`,
+  `DevicePolicy=closed` with `DeviceAllow=/dev/net/tun rw`,
+  `RestrictNamespaces`, address families `AF_UNIX AF_NETLINK AF_INET
+  AF_INET6`, `SystemCallFilter=@system-service ~@privileged`, the kernel,
+  clock, hostname, control-group and `/proc` protections,
+  `MemoryDenyWriteExecute`, `RemoveIPC`. `systemd-analyze security
+  --offline=yes` rates it 1.8 ("OK") with systemd 255; measure it again on
+  Debian 13 (docs/testing.md).
+- No `RuntimeDirectory=` (E9): `/run/amneziawg` comes from tmpfiles,
+  `routevpn-awg:routevpn-uapi` 2750, and is checked before every start.
+- The UAPI socket `/run/amneziawg/<iface>.sock` is `routevpn-awg`'s,
+  group `routevpn-uapi`, mode 0660 (U2); only the Agent's user is in that
+  group, so nobody else can talk to the engine. The pinned amneziawg-go
+  watches its socket with inotify `IN_ATTRIB` and shuts down on any change
+  of it (`ipc/uapi_linux.go`), so the mode cannot be set after the engine
+  started: `routevpn-awg-helper exec` binds and listens on the socket with
+  mode 0660 itself and then becomes amneziawg-go in the same process,
+  which takes the socket through `WG_UAPI_FD`. `listen()` and the engine
+  are therefore the same PID and user, and `SO_PEERCRED` on the Agent's
+  connections names the engine (U4). A socket a running engine answers on
+  is never replaced.
+- `ifup` (E10) runs as the engine user with the ambient `CAP_NET_ADMIN`,
+  not as root: address, MTU, link up, and a check of the socket's owner,
+  group and mode.
+- The engine keeps running when the Agent stops or is upgraded (no
+  `PartOf`/`BindsTo` on the Agent, E12). It never receives a key from a
+  file: the Agent sets it over UAPI.
+- The Agent's own unit is unchanged; it gets the socket group through
+  `usermod -aG routevpn-uapi`.
+
+### The network baseline (`routevpn-netbase.service`, `inet routevpn_awg`)
+
+- **A table of its own** (N1). `netbase.nft` holds `table`, `delete table`
+  and the definition of `inet routevpn_awg`, so `nft -f` replaces exactly
+  that table in one transaction. Nothing else is read or written: never
+  `flush ruleset`, never `/etc/nftables.conf`, never another table, and
+  `nftables.service` is never disabled. The file is checked with
+  `nft -c -f` before it is loaded.
+- **Scoped verdicts** (N2). Every drop and accept names an engine
+  interface (the set `engines`) or a fleet range (`fleet4`, `fleet6`, the
+  engines' subnets). Traffic that touches neither passes through these
+  chains untouched: a `wg0` on UDP 51820, Docker, the host's own services.
+  Because nftables evaluates every table, an `accept` here never overrides
+  another table's `drop`, which is why other firewalls are detected
+  (decision 6).
+- **Chains** (N3, N4):
+  - `pre_raw` (prerouting, priority raw, before conntrack): a packet for a
+    fleet address arriving on any interface but an engine (or `lo`) is
+    dropped, so the fleet is unreachable from the uplink; a packet from an
+    engine whose source is not in the fleet is dropped (spoofing).
+  - `input` (policy accept): from an engine only established/related
+    traffic, and ICMP echo rate-limited if `ICMP_ECHO=on`; everything
+    else from an engine is dropped. sshd, the Agent and every other local
+    service are unreachable through the tunnel, on the tunnel address and
+    on the node's public addresses.
+  - `forward` (policy **accept**, scoped): engine to engine is dropped
+    first (customer isolation, IPv4 and IPv6); traffic from an engine goes
+    to `from_customer`; to an engine only established/related is
+    accepted, anything else to an engine is dropped; anything else for a
+    fleet address is dropped; uplink to uplink is dropped (the node is not
+    an open router).
+  - `from_customer`: invalid conntrack state dropped; destinations in
+    `blocked4`/`blocked6` dropped (RFC 1918, CGNAT 100.64.0.0/10,
+    link-local, ULA fc00::/7, multicast, and the RFC 6890 list of
+    ADR-0048: 0.0.0.0/8, 127.0.0.0/8, 192.0.0.0/24, 198.18.0.0/15,
+    240.0.0.0/4 incl. 255.255.255.255, ::/128, ::1, ::ffff:0:0/96,
+    64:ff9b::/96, 64:ff9b:1::/48, 100::/64, 2001::/32, 2002::/16, and the
+    documentation ranges 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24,
+    2001:db8::/32, 3fff::/20); TCP port 25 dropped (decision 18); out of
+    the uplink accepted; everything else dropped.
+  - `postrouting` (srcnat): masquerade from the fleet out of the uplink.
+- **Order** (N6). No engine interface exists unless the table is loaded:
+  the engine unit `Requires=` and is `After=` the baseline, and before
+  every start the helper compares the loaded table with the configuration
+  (the sha256 of the rendered body is the table's comment) and with what
+  it loaded (the sha256 of `nft list table` recorded in
+  `/run/routevpn-awg`). A missing, stale or edited table stops the
+  engine from starting. `netbase down` and `--uninstall` delete the table
+  only when no `rvawg*` interface exists.
+- **Forwarding** (N7) is enabled by the helper after that check, at run
+  time only, never in `/etc/sysctl.conf` or `/etc/sysctl.d`; with IPv6,
+  `accept_ra=2` on `UPLINK6` comes first. At boot nothing is forwarded for
+  customers before the table is loaded, because their interfaces do not
+  exist yet (a forwarding switched on by the host's own configuration does
+  not change that).
+- **Restoring** (S6). The first value of each changed setting is kept in
+  `/var/lib/routevpn-agent/awg-sysctl.prev` (root-owned, written through a
+  temporary file and a rename). `--uninstall` acts only on the three
+  allowlisted keys from a root-owned file, and leaves forwarding on when
+  a sysctl configuration file sets it or another interface (WireGuard,
+  Docker, a bridge, a tunnel) may need it.
+
+### Installing (`--engine awg`)
+
+- **S2.** The engine binary must match its `SHA256SUMS` line **and** the
+  sha256 pinned in `install.sh` (the `AWG_ENGINE_*` lines, copied
+  verbatim from `deploy/engine.lock`; `deploy/check-engine-lock.sh` keeps
+  them equal). A release whose engine differs is refused.
+- **S3.** Every file is written to a temporary file in its directory,
+  given root ownership and its mode, and renamed into place.
+- **S4.** A file is written only when its content, owner or mode differ;
+  units are reloaded and services reloaded or restarted only when
+  something they use changed. The same command run twice changes nothing.
+- **S5.** All checks run before the first change: Debian 13, tools,
+  checksums, ports (never 51820, never one in use), subnets (inside
+  10.200.0.0/16, apart, clear of the host's addresses and routes),
+  uplink, other firewalls (decision 6), and no foreign socket in
+  `/run/amneziawg`.
+- Configuration files are parsed strictly and never sourced (by the
+  helper, by the installer and by the Agent).
+- Interfaces whose name does not match `^rvawg[0-9]{1,2}$` are never
+  changed; an existing `rvawgN` that is not a TUN is refused, not removed.
+
 ## Residual risks
 
 - The 3x-ui API token is admin-equivalent. Anyone who can read it, or run
@@ -107,3 +233,23 @@ active ufw or firewalld; it never enables a firewall or touches other rules.
 - A failed AmneziaWG interface (for example a port taken by another
   program) is not detected as unhealthy: 3x-ui reports no per-inbound state.
   The Core still sees the missing handshakes.
+- **AmneziaWG nodes, N9:** traffic of a 3x-ui/Xray inbound on the same
+  host is not covered by the baseline (it does not come from an `rvawg*`
+  interface). Phase 1 nodes should not run 3x-ui.
+- **AmneziaWG nodes:** `systemctl reload nftables` with Debian's
+  `/etc/nftables.conf` flushes the whole ruleset first; until
+  `routevpn-netbase` has reloaded the table (right after), the engines run
+  without it: customers' traffic is then filtered only by the host's own
+  rules, and not masqueraded. `systemctl restart nftables` (or `stop`)
+  stops the engines with the baseline instead.
+- **AmneziaWG nodes:** the pinned engine stops when anything changes its
+  socket's attributes (root or the engine user only, since the directory
+  is 2750); the unit then ends cleanly and is not restarted
+  automatically (`systemctl restart routevpn-awg@<iface>`). The Agent
+  reports the engine unreachable meanwhile.
+- **AmneziaWG nodes:** a restart of an engine (upgrade, `--reconfigure`,
+  `systemctl restart nftables`) drops all its peers until the Agent
+  restores them; every customer on it handshakes again.
+- **AmneziaWG nodes:** the engine user holds `CAP_NET_ADMIN`; whoever
+  runs code as `routevpn-awg` can change the host's network configuration
+  (but not files outside `/run/amneziawg`).

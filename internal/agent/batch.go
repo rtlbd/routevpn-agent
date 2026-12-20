@@ -94,6 +94,10 @@ func (p *processor) applyBatch(ctx context.Context, cmds []*agentv1.ConnectRespo
 		failAll(fmt.Errorf("%w: %s", engine.ErrPrecondition, view.Fatal))
 		return
 	}
+	if p.awg {
+		p.applyBatchAWG(ctx, cmds, todo, res, view, now)
+		return
+	}
 	type ensureItem struct {
 		i    int
 		peer engine.Peer

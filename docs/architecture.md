@@ -25,7 +25,7 @@ out: to the Core's node gateway and to the panel on loopback.
 | `internal/engine` | the adapter: panel checks, engine discovery, ensure/remove/reconcile with read-back, handshakes, counters, engine settings (key and parameters) |
 | `internal/sealing` | the sealing key and the HPKE transport of engine server keys (the Core's ADR-0035) |
 | `internal/agent` | the loops and the command processor |
-| `internal/store` | bbolt: applied peers, tombstones, usage epochs, applied engine settings |
+| `internal/store` | bbolt: applied peers, tombstones, usage epochs, applied engine settings; on awg the desired peers and the refusal and time marks |
 | `internal/sysinfo` | CPU, memory, network from `/proc` |
 | `api/proto` | a copy of the Core's `routevpn/agent/v1` protocol (`make proto-sync-check`) |
 
@@ -33,7 +33,7 @@ out: to the Core's node gateway and to the panel on loopback.
 
 | Loop | Interval | Does |
 |---|---|---|
-| heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics (CPU, memory, network over all interfaces but loopback, uptime; load averages, swap and the root filesystem as `metrics.host`, left out when any of them cannot be read), host facts (`host_info`: os-release `PRETTY_NAME`, kernel release, architecture, CPU model and cores, the 3x-ui and Xray versions the panel reports), capabilities, the sealing public key, how long the previous heartbeat call took (`previous_round_trip`: the node's latency to the Core; not sent on the first call, after a failed one, or above 60 s) |
+| heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics (CPU, memory, network over all interfaces but loopback, uptime; load averages, swap and the root filesystem as `metrics.host`, left out when any of them cannot be read), host facts (`host_info`: os-release `PRETTY_NAME`, kernel release, architecture, CPU model and cores, the 3x-ui and Xray versions the panel reports, the engine backend `engine_backend` (`xui` or `awg`, always sent, also while the engine is down) and with `awg` the pinned amneziawg-go release `awg_version` from `AWG_VERSION_FILE`, empty when that file is missing or malformed), capabilities, the sealing public key, how long the previous heartbeat call took (`previous_round_trip`: the node's latency to the Core; not sent on the first call, after a failed one, or above 60 s) |
 | stream | always open, reconnects with backoff | receives commands, sends results and events |
 | monitor | 30 s | re-reads the panel; restores engine settings changed by hand; when Xray restarted, checks for drift, then reports `EngineRestarted` |
 | handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced; reads 3x-ui's AmneziaWG device failures for health |
@@ -144,3 +144,76 @@ or a parameter for an engine.
   `INVALID_ARGUMENT`; 3x-ui refusing the settings is `FAILED_PRECONDITION`
   with its message. No key, sealed or not, is logged or put in a result
   message.
+
+## Direct AmneziaWG engine
+
+`ENGINE_BACKEND=awg` (phase 1 of Instant Connect; the Core's ADR-0048)
+replaces 3x-ui with `amneziawg-go` processes the Agent drives over their
+UAPI sockets (`internal/engine/awg`, wired in `cmd`). Everything in this
+section applies only then; a 3x-ui node behaves, validates and stores
+exactly as above. `internal/agent` reaches the engine through `Engine`
+and the optional `LocalEngine` (`InstanceID`, `Configured`, `Wipe`); it
+never imports the engine package.
+
+The engine keeps no peer and no key across its own restart, so the Agent
+keeps the Core's desired peers.
+
+- **Desired peers.** Bucket `desired`, `peer_id` →
+  `{gen, public_key, allowed_ips, engine_id, not_after, updated_at}`
+  (`not_after` is reserved, always zero). It is created on the first
+  write, so a 3x-ui node's `agent.db` never has it. `agent.Directory`
+  serves it to the engine, which knows peers only by public key; a record
+  that cannot be decoded or parsed names no peer (treated as removed).
+- **Write order.** EnsurePeer: fence, `PutDesired` (fsynced), engine,
+  `SetApplied`, then `OK`; a failed engine change keeps the desired record
+  and the peer goes to the retry loop. A new public key for a known peer
+  removes the old key first, while the directory still names it.
+  RevokePeer: fence, engine removal, then `RevokeDesired` (desired and
+  applied deleted, tombstone raised, one transaction); a failed removal
+  keeps the desired record. Reconcile: `PutDesiredSet` replaces the whole
+  set and marks it complete (`meta awg.desired_complete=1`) before the
+  engine is reconciled. Batched commands follow the same order.
+- **Fencing.** An EnsurePeer not above the tombstone, or below the
+  applied or the desired generation, changes nothing and is answered with
+  the applied generation. A RevokePeer below the desired generation
+  changes nothing and is answered `OK`, `removed=false`: an older
+  revocation never deletes a newer peer (3x-ui keeps today's rule).
+- **Start.** Before the first dial, under the command lock: the refusal
+  mark and the Core time are loaded; every engine's socket is waited for
+  (at most 30 s; a later one is restored when it appears). Per engine:
+  its settings are put back (the stored ones; a running key with no
+  record is recorded; an engine without any key gets one generated once,
+  X25519 with fresh parameters, sealed to the Agent's own sealing key and
+  recorded at generation 0 before it is applied; the Core may replace it
+  with EnsureEngine). Then the peers, tombstoned ones left out: a new or
+  empty store, or an unreadable record, first wipes the engine (it never
+  adopts peers the store does not name); with a complete set the engine
+  is reconciled to it; otherwise the desired peers are applied and
+  nothing else is removed until the first Core Reconcile. Verified peers
+  get their applied records; peers the engine (re)created get a new usage
+  epoch.
+- **Engine restart.** Every engine's `InstanceID` (the process behind the
+  socket) is read every second; a new one runs the same restore. A
+  restore that fails as a whole is retried with the backoff below. The
+  monitor loop still reports `EngineRestarted` (the view's uptime comes
+  from the engines' processes), so the Core also reconciles.
+- **Retry.** Peers whose engine change failed are applied again on their
+  own, with exponential backoff and full jitter from 1 s to 5 min, at
+  most 1000 a round; a peer revoked or replaced meanwhile leaves the set.
+- **Refusal.** `UNAUTHENTICATED` from Heartbeat or Connect counts only
+  when seen twice: the first one reconnects, and only a second one on the
+  fresh connection at least 30 s later confirms it. (gRPC reports an
+  unverified gateway as `UNAVAILABLE`, so the status came from the Core
+  over a session verified against `CORE_CA_FILE`.) Then `refused_at` is
+  written (fsynced) and every engine is wiped. While it stands nothing is
+  restored or retried and no stream is opened; only an accepted heartbeat
+  clears it, and the Core's reconciliation on the next stream brings the
+  peers back. It survives a restart.
+- **Time.** The highest Core time seen (`core_time_floor`) and the clock
+  offset (`clock_offset`) are kept in `meta`; the offset is used from the
+  start. Tombstones are pruned by the later of the node's clock plus the
+  offset and the floor plus the time since it was seen (monotonic), so a
+  clock reset at boot neither keeps them forever nor needs the Core.
+- **Batching.** `BATCH_WINDOW` defaults to 0 on awg: a command is applied
+  at once, together with the peer commands already queued behind it (at
+  most 500), without waiting.

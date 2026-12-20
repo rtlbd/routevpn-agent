@@ -67,6 +67,18 @@ type processor struct {
 	onEngineChange func(context.Context)
 	// restoreFailed is when restoring an engine last failed.
 	restoreFailed map[string]time.Time
+
+	// awg is set with ENGINE_BACKEND=awg: peer commands keep the desired
+	// peers in the store (awgcommands.go), and local is the engine's
+	// restore interface (local.go).
+	awg   bool
+	local LocalEngine
+	// retry holds the peers whose engine change failed (awg), by peer ID.
+	retry map[string]*retryState
+	// clock is the node's own clock (retry scheduling); now is the Core's.
+	clock func() time.Time
+	// jitter returns a uniform duration in [0, d] (tests replace it).
+	jitter func(d time.Duration) time.Duration
 }
 
 func (p *processor) flushUsage(ctx context.Context) {
@@ -164,10 +176,19 @@ func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now
 	}
 	switch c := cmd.GetCommand().(type) {
 	case *agentv1.ConnectResponse_EnsurePeer:
+		if p.awg {
+			return p.ensureAWG(ctx, id, view, c.EnsurePeer.GetPeer(), now)
+		}
 		return p.ensure(ctx, id, view, c.EnsurePeer.GetPeer(), now)
 	case *agentv1.ConnectResponse_RevokePeer:
+		if p.awg {
+			return p.revokeAWG(ctx, id, c.RevokePeer, now)
+		}
 		return p.revoke(ctx, id, c.RevokePeer, now)
 	case *agentv1.ConnectResponse_Reconcile:
+		if p.awg {
+			return p.reconcileAWG(ctx, id, view, c.Reconcile)
+		}
 		return p.reconcile(ctx, id, view, c.Reconcile)
 	case *agentv1.ConnectResponse_EnsureEngine:
 		return p.ensureEngine(ctx, id, view, c.EnsureEngine, now)
