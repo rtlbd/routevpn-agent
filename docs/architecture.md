@@ -558,9 +558,20 @@ gives such installations only to nodes that advertise
 after `peersync.v1`) only when all hold:
 - `ENGINE_BACKEND=awg` with revision sync (`peersync.v1`; a 3x-ui Agent
   never advertises either);
-- exactly one engine in `AWG_ENGINES`;
+- exactly one engine in `AWG_ENGINES`, and its ID is `default`: the Core
+  installs fleet peers and the node's probe peer on the engine named
+  `default`, so a lone engine with another ID would take neither;
 - that engine's `IPV4_SUBNET` is exactly `10.200.0.0/16` (the fleet range,
-  `config.AWGFleetIPv4`), so every fleet address fits it.
+  `config.AWGFleetIPv4`), so every fleet address fits it;
+- that engine has no `IPV6_SUBNET`: fleet installations are IPv4-only
+  until IPv6 is verified on the nodes (ADR-0048 decision 33), and a
+  dual-stack engine needs a /128 on every peer.
+
+It goes out in every heartbeat, not only at the start: `RegisterNode`
+carries only `peers.v1`, and the Core keeps a capability only while
+heartbeats bring it (`TestFleetAddressInEveryHeartbeat`: the first
+heartbeat, those after a failed call, and those sent while the engine is
+down or unreadable all carry it).
 
 It is computed once at start from the configuration (`fleetNode`,
 `internal/agent/agent.go`) and, like every capability, never follows the
@@ -571,7 +582,8 @@ therefore applies no hysteresis of its own; the Core applies the
 10-minute hysteresis before it acts on a capability that disappeared
 (for example a downgrade that is rolled back). Code and tests:
 `internal/agent/agent.go`, `internal/agent/fleet_test.go`
-(`TestFleetAddressCapability`, `TestFleetAddressCapabilityIsFixed`).
+(`TestFleetAddressCapability`, `TestFleetAddressCapabilityIsFixed`),
+`internal/agent/fleet_core_test.go`.
 
 **Renewals never touch the engine.** The Core renews a fleet
 installation by sending it again at a higher generation with the new
@@ -590,11 +602,57 @@ usage epoch (the counters run on). The apply loop is woken only to report
 the outcome: `PeerApplyStatus` UPSERT ok at the new generation, like any
 applied upsert. Anything else (a new key or address, another engine, a
 peer whose earlier generation is still pending or failed, an invalid
-upsert) is engine work as before. `TestRenewalDoesNotTouchTheEngine` wraps
-the engine and counts every call: a renewal makes none (without the rule
-it made two: `Inspect` and `Apply`). The real engine is not involved, so
+upsert) is engine work as before. `TestRenewalDoesNotTouchTheEngine`
+(delta) and `TestRenewalBySnapshotDoesNotTouchTheEngine` (snapshot onto a
+cursor) wrap the engine and count every call: a renewal makes none
+(without the rule it made two: `Inspect` and `Apply`). A renewal never
+brings back a removed peer: the tombstone check comes first, so a
+renewal at or below a removal's generation is ignored like any upsert. The real engine is not involved, so
 there is no real-engine test of this path; the end-to-end renewal without
 a reset is the Phase 3 fleet scenario (A6, not yet written).
+
+**Priority removes ahead of deltas.** The Core sends a priority remove
+that lies beyond the next delta as `REMOVE_ONLY` first. It is accepted at
+any cursor (it never moves the cursor), applied at once, and raises the
+tombstones; the deltas for the lower revisions that follow still carry
+the older upserts of those peers (a new installation, or a renewal of an
+applied one), which the tombstones fence off, so the peer is never
+installed or put back; the delta that holds the remove repeats it, and
+the cursor advances delta by delta as usual
+(`TestRemoveOnlyAheadOfDeltasForLowerRevisions`: cursor 3, `REMOVE_ONLY`,
+then the deltas 3..4 and 4..5, ending at 5 with neither peer desired or
+in the engine). The repeated remove of a peer whose removal was already
+confirmed is applied again (no key is known any more, so it reads the
+engine and is confirmed when no key is unnamed) and reported again; the
+Core applies it idempotently.
+
+**Leaving revision sync removes fleet peers through the mailbox.** After
+the node leaves revision sync (the first mailbox peer command: the Core's
+switch off, a refused join, or an Agent without `peersync.v1`), a mailbox
+`Reconcile` replaces the whole desired set and `Engine.Reconcile` removes
+every key on the engines in the view that its desired set does not name,
+peers installed by revision sync (fleet peers, renewed or not) and keys
+no peer names included; the probe peer stays because the Core lists it
+(`TestMailboxReconcileAfterLeavingRemovesSyncPeers`, both when the
+`Reconcile` is the command that leaves and when an `EnsurePeer` left
+first; the engine side is `internal/engine/awg` `TestReconcile`). Nothing
+from the older sync store puts them back: no cursor, no sync work, no
+local reconcile and no local expiry run afterwards. An older Agent
+binary (a downgrade below `peersync.v1`) never reads the sync buckets
+and runs the same mailbox `Reconcile` path on the shared desired set; it
+was not run against this store in a test here.
+
+**The probe address.** `10.200.255.254` (the last usable address of the
+fleet range, the Core's `ipam.ProbeAddress`) belongs to the node's probe
+peer. The Agent cannot tell a probe peer from a device's peer: the
+protocol does not mark it (it is an ordinary `Peer` at generation 1). What
+holds is that the engine never lets two peers share an address (a
+desired peer whose address another held key has is refused
+`FAILED_PRECONDITION`, and inside one set the second is refused;
+`internal/engine/awg` `TestValidationAddresses`), so a device's peer at
+that address is refused wherever the probe peer is installed first, and
+the Core's IPAM never hands it out. The Agent has no rule of its own
+that refuses a device's peer at the probe address.
 
 **Local expiry index.** Bucket `expiry` maps `<not_after><peer_id>`
 (8 bytes big-endian Unix nanoseconds, then the peer ID) to nothing, for

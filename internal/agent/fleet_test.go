@@ -37,7 +37,14 @@ func TestFleetAddressCapability(t *testing.T) {
 		{"3x-ui", config.BackendXUI, []config.AWGEngine{fleet}, syncNode, false},
 		{"awg, two engines", config.BackendAWG, []config.AWGEngine{awgEngine("a", "rvawg0", "10.200.0.0/17"), awgEngine("b", "rvawg1", "10.200.128.0/17")}, syncNode, false},
 		{"awg, one engine on a /24 of the range", config.BackendAWG, []config.AWGEngine{awgEngine("default", "rvawg0", "10.200.0.0/24")}, syncNode, false},
+		// The Core installs fleet peers and the probe peer on "default".
+		{"awg, one engine on the fleet range not called default", config.BackendAWG, []config.AWGEngine{awgEngine("fleet", "rvawg0", "10.200.0.0/16")}, syncNode, false},
 		{"awg, one engine on a /17 of the range", config.BackendAWG, []config.AWGEngine{awgEngine("default", "rvawg0", "10.200.0.0/17")}, syncNode, false},
+		{"awg, one fleet engine with an IPv6 subnet", config.BackendAWG, []config.AWGEngine{func() config.AWGEngine {
+			e := fleet
+			e.IPv6 = netip.MustParsePrefix("fd12:3456:789a::/64")
+			return e
+		}()}, syncNode, false},
 		{"awg, no engine loaded", config.BackendAWG, nil, syncNode, false},
 		{"awg without revision sync (no node ID)", config.BackendAWG, []config.AWGEngine{fleet}, "", false},
 	} {

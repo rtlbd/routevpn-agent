@@ -55,14 +55,18 @@ tests' fake UAPI server (`fakeuapi_test.go`, structured like
 | F20 | `listen_port` rebinds the UDP socket even when unchanged | `device/uapi.go:316-331`, `device/device.go:525-562` | source |
 | F21 | Engine error messages can carry values (`allowed_ip` parse errors print the address) | `device/uapi.go:696-699`, `240` | real |
 
-**Fleet nodes** (ADR-0048 Phase 3). A node with exactly one engine whose
-IPv4 subnet is the whole fleet range `10.200.0.0/16` advertises
+**Fleet nodes** (ADR-0048 Phase 3). A node with exactly one engine,
+called `default`, whose IPv4 subnet is the whole fleet range
+`10.200.0.0/16` and which has no IPv6 subnet, advertises
 `fleet_address.v1` (with revision sync); the Core then gives it fleet
 installations, whose addresses are the same on every fleet node. A
 renewal of such an installation (only the generation and `not_after`
 change) is stored without any engine call, so it never resets a session
 or restarts a peer's counters
-([architecture.md](architecture.md#fleet-nodes-fleet_addressv1)). One /16
+([architecture.md](architecture.md#fleet-nodes-fleet_addressv1)). The
+probe address `10.200.255.254` is kept free for the Core's probe peer
+only by the engine's address uniqueness and the Core's IPAM: the Agent
+cannot tell a probe peer from a device's (same section). One /16
 holds 65,533 peers (65,532 devices and the Core's probe; the network
 address, `.0.1` and the broadcast address are never handed out), fewer
 than `MaxPeers`; the adapter's scale test

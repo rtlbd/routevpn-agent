@@ -39,8 +39,8 @@ const (
 	// CapFleetAddress says the node can serve fleet installations (the
 	// Core's ADR-0048 Phase 3): devices keep one address from the fleet
 	// range on every fleet node. Advertised only by an awg Agent with
-	// revision sync and exactly one engine whose IPv4 subnet is the whole
-	// fleet range (fleetNode).
+	// revision sync and exactly one engine, called "default", whose IPv4
+	// subnet is the whole fleet range (fleetNode).
 	CapFleetAddress = "fleet_address.v1"
 )
 
@@ -302,13 +302,21 @@ func (a *Agent) capabilities(*engine.View) []string {
 }
 
 // fleetNode reports whether cfg makes a fleet node (ADR-0048 Phase 3):
-// ENGINE_BACKEND=awg, exactly one engine, and its IPv4 subnet exactly the
-// fleet range 10.200.0.0/16 (config.AWGFleetIPv4), so every fleet address
-// the Core hands out fits it. The engine subnets come from the per-engine
-// files (config.LoadAWGEngines, before New).
+// ENGINE_BACKEND=awg, exactly one engine, that engine called "default",
+// and its IPv4 subnet exactly the fleet range 10.200.0.0/16
+// (config.AWGFleetIPv4), so every fleet address the Core hands out fits
+// it. The Core installs fleet peers and the node's probe peer (whose
+// address, 10.200.255.254, it never gives a device) on the engine named
+// "default"; an engine with another ID would take neither. The engine
+// subnets come from the per-engine files (config.LoadAWGEngines, before
+// New).
 func fleetNode(cfg *config.Config) bool {
 	return cfg != nil && cfg.EngineBackend == config.BackendAWG && len(cfg.AWG.Engines) == 1 &&
-		cfg.AWG.Engines[0].IPv4 == config.AWGFleetIPv4
+		cfg.AWG.Engines[0].ID == engine.DefaultID && cfg.AWG.Engines[0].IPv4 == config.AWGFleetIPv4 &&
+		// ADR-0048 decision 33: fleet installations are IPv4-only until IPv6
+		// is verified on the nodes, and a dual-stack engine needs a /128 on
+		// every peer (checkAddresses), so such an engine is not a fleet engine.
+		!cfg.AWG.Engines[0].IPv6.IsValid()
 }
 
 // needsEngines: one engine called "default" is reported the old way
