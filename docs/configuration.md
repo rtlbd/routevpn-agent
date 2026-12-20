@@ -19,7 +19,7 @@ so a typo cannot be silently ignored. Every command takes
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 | `HANDSHAKE_INTERVAL` | `15s` | How often handshakes are reported and 3x-ui's AmneziaWG device failures are read (5s–10m). |
 | `USAGE_INTERVAL` | `60s` | How often traffic counters are reported (10s–1h). |
-| `DRIFT_INTERVAL` | `5m` | How often 3x-ui is compared with the applied state (30s–24h). |
+| `DRIFT_INTERVAL` | `5m` (`60s` with `ENGINE_BACKEND=awg`) | How often the engine is compared with the applied state (30s–24h). On 3x-ui each check reads every client over the panel API; on the direct engine it is a local read, and on a revision sync node a drift (also a key no peer names) starts the local reconcile at once, so this bounds how long such a key stays. |
 | `BATCH_WINDOW` | `1s` | How long peer commands are gathered and then applied to 3x-ui in one change (0–5s; `0` applies each at once). Every client change on a 3x-ui inbound resets the sessions of all its clients for about 15 s, once per change ([3x-ui.md](3x-ui.md)). |
 | `XUI_TIMEOUT` | `10s` | Timeout of one panel API call (1s–2m). |
 | `ENGINE_BACKEND` | `xui` | `xui` (3x-ui, everything above) or `awg` (the direct AmneziaWG engine, [below](#direct-amneziawg-engine-engine_backendawg)). |

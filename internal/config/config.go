@@ -163,8 +163,14 @@ func FromValues(v map[string]string) (*Config, error) {
 	// With the direct engine peer commands cost no session reset, so they
 	// are applied at once unless BATCH_WINDOW says otherwise.
 	batchDefault := time.Second
+	// Each drift check reads every 3x-ui client over the panel API; on the
+	// direct engine it is a local UAPI read, and on a revision sync node it
+	// is what removes a key no peer names (ADR-0048 decision 2) between
+	// the 15-minute local reconciles.
+	driftDefault := 5 * time.Minute
 	if awg {
 		batchDefault = 0
+		driftDefault = time.Minute
 	}
 	c := &Config{
 		CoreAddr:          get("CORE_ADDR", ""),
@@ -178,7 +184,7 @@ func FromValues(v map[string]string) (*Config, error) {
 		LogLevel:          get("LOG_LEVEL", "info"),
 		HandshakeInterval: dur("HANDSHAKE_INTERVAL", 15*time.Second, 5*time.Second, 10*time.Minute),
 		UsageInterval:     dur("USAGE_INTERVAL", 60*time.Second, 10*time.Second, time.Hour),
-		DriftInterval:     dur("DRIFT_INTERVAL", 5*time.Minute, 30*time.Second, 24*time.Hour),
+		DriftInterval:     dur("DRIFT_INTERVAL", driftDefault, 30*time.Second, 24*time.Hour),
 		// The Core waits 20 s for a command's result.
 		BatchWindow: dur("BATCH_WINDOW", batchDefault, 0, 5*time.Second),
 		XUITimeout:  dur("XUI_TIMEOUT", 10*time.Second, time.Second, 2*time.Minute),

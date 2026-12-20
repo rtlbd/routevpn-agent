@@ -71,8 +71,9 @@ docs/                install configuration 3x-ui architecture security testing
 
 - `agent.Engine` (`internal/agent/commands.go`): `Inspect`, `Ensure`,
   `Remove`, `Reconcile`, `Apply`, `Clients`, `Handshakes`, `SetEngine`,
-  `PrivateKey`. Only `engine.XUI` (`internal/engine/xuiengine.go`)
-  implements it today.
+  `PrivateKey`. Two engines implement it: `engine.XUI`
+  (`internal/engine/xuiengine.go`) and the direct AmneziaWG engine
+  (`internal/engine/awg`), chosen by `ENGINE_BACKEND`.
 - Every change of a 3x-ui inbound's clients resets **all** its sessions
   for about 15 s (`docs/3x-ui.md#clients`, measured table). That is why
   `BATCH_WINDOW` exists: peer commands in the window cost one `Inspect`,
@@ -170,4 +171,7 @@ Instant Connect is designed in the Core repository: the plan in
 Phase 1, a direct AmneziaWG engine here (userspace `amneziawg-go`, UAPI,
 no `replace_peers`), is a **hard gate**: it must prove on the pinned build
 that peer changes do not disturb other sessions before anything depends on
-it. None of it exists yet; everything above describes the 3x-ui engine.
+it. Phase 1 is implemented (`internal/engine/awg`, `ENGINE_BACKEND=awg`).
+Phase 2 revision sync (`peersync.v1`, awg only: `internal/agent/sync.go`,
+`internal/store/sync.go`, `docs/architecture.md`) is being added; later
+phases are not implemented.

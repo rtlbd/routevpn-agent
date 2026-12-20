@@ -137,6 +137,7 @@ type fakeEngine struct {
 	reconcile  func([]engine.Peer) (*engine.Outcome, error)
 	apply      func([]engine.Peer, []string) (*engine.Outcome, error)
 	clients    func() (map[string]*engine.Current, error)
+	owners     func() map[string]string // Clients' key owners; unset, none
 	handshakes func() ([]engine.Handshake, error)
 	devices    func() map[int]engine.DeviceEvent
 	setEngine  func(e *engine.Info, private []byte, params map[string]string) error
@@ -300,13 +301,17 @@ func (f *fakeEngine) Apply(_ context.Context, _ *engine.View, ensure []engine.Pe
 
 func (f *fakeEngine) Clients(context.Context) (map[string]*engine.Current, map[string]string, error) {
 	f.mu.Lock()
-	fn := f.clients
+	fn, ofn := f.clients, f.owners
 	f.mu.Unlock()
+	owners := map[string]string{}
+	if ofn != nil {
+		owners = ofn()
+	}
 	if fn == nil {
-		return map[string]*engine.Current{}, map[string]string{}, nil
+		return map[string]*engine.Current{}, owners, nil
 	}
 	m, err := fn()
-	return m, map[string]string{}, err
+	return m, owners, err
 }
 
 func (f *fakeEngine) Handshakes(context.Context, *engine.View) ([]engine.Handshake, map[int]engine.DeviceEvent, error) {

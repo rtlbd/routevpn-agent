@@ -55,6 +55,36 @@ func TestAWGAllSet(t *testing.T) {
 	}
 }
 
+// DRIFT_INTERVAL defaults to 60 s on the direct engine (a local UAPI read;
+// on a revision sync node it bounds how long a key no peer names stays)
+// and to 5 min on 3x-ui (a panel API call); the 30 s minimum and an
+// explicit value hold for both.
+func TestDriftIntervalDefaultFollowsTheBackend(t *testing.T) {
+	tests := []struct {
+		name string
+		v    map[string]string
+		want time.Duration
+	}{
+		{"awg default", awgMinimal(), time.Minute},
+		{"xui default", with(), 5 * time.Minute},
+		{"xui spelled out", with("ENGINE_BACKEND", "xui"), 5 * time.Minute},
+		{"awg explicit", awgMinimal("DRIFT_INTERVAL", "5m"), 5 * time.Minute},
+		{"awg minimum", awgMinimal("DRIFT_INTERVAL", "30s"), 30 * time.Second},
+		{"xui explicit", with("DRIFT_INTERVAL", "45s"), 45 * time.Second},
+	}
+	for _, tt := range tests {
+		c, err := FromValues(tt.v)
+		if err != nil || c.DriftInterval != tt.want {
+			t.Errorf("%s: DriftInterval = %v, %v; want %v", tt.name, c, err, tt.want)
+		}
+	}
+	for _, v := range []map[string]string{awgMinimal("DRIFT_INTERVAL", "29s"), with("DRIFT_INTERVAL", "29s")} {
+		if _, err := FromValues(v); err == nil || !strings.Contains(err.Error(), "DRIFT_INTERVAL: must be a duration between 30s and 24h0m0s") {
+			t.Errorf("DRIFT_INTERVAL=29s: %v", err)
+		}
+	}
+}
+
 func TestBackendErrors(t *testing.T) {
 	tests := []struct {
 		name string

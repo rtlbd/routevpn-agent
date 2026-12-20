@@ -106,6 +106,10 @@ type Agent struct {
 	// instances and engineRetry belong to startLocal and the watch loop.
 	instances   map[string]string
 	engineRetry map[string]*retryState
+	// holdUntil is set at a start with a sync cursor: until then, or the
+	// first sync contact, nothing is restored or applied from agent.db
+	// (local.go restoreHeld). Zero once released.
+	holdUntil time.Time
 	// awgVersion reads AWG_VERSION_FILE for the heartbeat (awgversion.go).
 	awgVersion *awgVersionFile
 }
@@ -126,6 +130,9 @@ func New(o Options) *Agent {
 	if o.Config != nil && o.Config.EngineBackend == config.BackendAWG {
 		a.awg, a.proc.awg, a.proc.local = true, true, o.Local
 		a.awgVersion = &awgVersionFile{path: o.Config.AWG.VersionFile, log: o.Log}
+		if o.Node != nil && o.Node.NodeID != "" {
+			a.proc.sync = newSyncer(o.Store, o.Log, o.Node.NodeID, o.Now)
+		}
 	}
 	return a
 }
@@ -152,6 +159,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	if a.awg {
 		loops = append(loops, a.engineWatchLoop, a.retryLoop)
+	}
+	if a.proc.sync != nil {
+		loops = append(loops, a.syncLoop)
 	}
 	for _, f := range loops {
 		wg.Add(1)
@@ -262,12 +272,17 @@ func (a *Agent) trySend(ctx context.Context, msg *agentv1.ConnectRequest) bool {
 // must not depend on the panel's current state: the Core leaves the peers
 // of non-default engines out of a reconciliation for an Agent without
 // engines.v1, and the Agent would then remove them. engine_settings.v1
-// depends only on the sealing key, which is loaded at start.
+// depends only on the sealing key, which is loaded at start; peersync.v1
+// only on ENGINE_BACKEND=awg (never with 3x-ui).
 func (a *Agent) capabilities(*engine.View) []string {
+	caps := []string{CapPeers, CapEngines}
 	if a.proc.seal != nil {
-		return []string{CapPeers, CapEngines, CapEngineSettings}
+		caps = append(caps, CapEngineSettings)
 	}
-	return []string{CapPeers, CapEngines}
+	if a.proc.sync != nil {
+		caps = append(caps, CapPeerSync)
+	}
+	return caps
 }
 
 // needsEngines: one engine called "default" is reported the old way
@@ -381,6 +396,7 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 			SwapUsedBytes: h.SwapUsedBytes, SwapTotalBytes: h.SwapTotalBytes, DiskUsedBytes: h.DiskUsedBytes, DiskTotalBytes: h.DiskTotalBytes}
 	}
 	req.HostInfo = a.hostInfo(v)
+	req.Sync = a.syncHeartbeat()
 	return req
 }
 
@@ -529,6 +545,13 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 	}
 	send := make(chan *agentv1.ConnectRequest, 64)
 	cmds := make(chan *agentv1.ConnectResponse, 64)
+	if a.proc.sync != nil {
+		// The cursor goes first, before any other message (the gateway
+		// resumes revision sync from it).
+		for _, m := range a.proc.sync.openMessages() {
+			send <- m
+		}
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { // the only sender on the stream
@@ -565,9 +588,16 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 			} else {
 				results = a.proc.handleBatch(sctx, batch)
 			}
+			out := make([]*agentv1.ConnectRequest, 0, len(results))
 			for _, res := range results {
+				out = append(out, &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Result{Result: res}})
+			}
+			if a.proc.sync != nil {
+				out = append(out, a.proc.sync.afterResult()...)
+			}
+			for _, m := range out {
 				select {
-				case send <- &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Result{Result: res}}:
+				case send <- m:
 				case <-sctx.Done():
 					return
 				}
@@ -582,6 +612,10 @@ func (a *Agent) runStream(ctx context.Context, conn *gateway.Conn) error {
 	// every peer's current counters again. The Core counts a repeated
 	// reading as a zero delta, so nothing is counted twice.
 	a.resendUsage()
+	if a.proc.sync != nil {
+		// Outcomes queued on an earlier stream may never have left.
+		a.resendSync()
+	}
 	defer func() {
 		a.mu.Lock()
 		if a.send == send {

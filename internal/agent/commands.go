@@ -77,6 +77,9 @@ type processor struct {
 	retry map[string]*retryState
 	// clock is the node's own clock (retry scheduling); now is the Core's.
 	clock func() time.Time
+	// sync is the revision sync state (sync.go), set with
+	// ENGINE_BACKEND=awg only.
+	sync *syncer
 	// jitter returns a uniform duration in [0, d] (tests replace it).
 	jitter func(d time.Duration) time.Duration
 }
@@ -121,8 +124,13 @@ func failure(id string, err error) *agentv1.CommandResult {
 }
 
 // handle applies one command and returns its result. It never panics on
-// bad input: every malformed command gets INVALID_ARGUMENT.
+// bad input: every malformed command gets INVALID_ARGUMENT. A PeerSync
+// goes to the revision sync (sync.go) before anything else: it has no
+// deadline, needs no engine and never waits for the processor's lock.
 func (p *processor) handle(ctx context.Context, cmd *agentv1.ConnectResponse) *agentv1.CommandResult {
+	if cmd.GetPeerSync() != nil && p.sync != nil {
+		return p.sync.handle(cmd)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()
@@ -135,7 +143,14 @@ func (p *processor) handle(ctx context.Context, cmd *agentv1.ConnectResponse) *a
 		p.log.Debug("command replayed; returning the cached result", slog.String("command_id", id))
 		return c.res
 	}
-	res := p.apply(ctx, cmd, now)
+	var res *agentv1.CommandResult
+	if cmd.GetPeerSync() != nil {
+		// Without peersync.v1 (3x-ui): refused, nothing applied.
+		res = &agentv1.CommandResult{Status: agentv1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT,
+			Message: "PeerSync needs the capability " + CapPeerSync + " (ENGINE_BACKEND=awg)"}
+	} else {
+		res = p.apply(ctx, cmd, now)
+	}
 	res.CommandId = id
 	p.cache[id] = cached{res: res, at: now}
 	return res
@@ -163,6 +178,17 @@ func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now
 	// state, so it is checked before the panel is read.
 	if err := precheck(cmd); err != nil {
 		return failure(id, err)
+	}
+	if peerCommand(cmd) {
+		// A mailbox peer command: the older sync store must not undo it.
+		if err := p.leaveSync(ctx); err != nil {
+			// Still synced: a revocation is carried out as a sync removal;
+			// EnsurePeer and Reconcile are refused.
+			if r := cmd.GetRevokePeer(); r != nil {
+				return p.revokeSynced(ctx, []string{id}, []*agentv1.RevokePeer{r}, err)[0]
+			}
+			return failure(id, err)
+		}
 	}
 	view, err := p.eng.Inspect(ctx)
 	if err != nil {
@@ -196,6 +222,16 @@ func (p *processor) apply(ctx context.Context, cmd *agentv1.ConnectResponse, now
 		return p.exportEngineKey(ctx, id, view, c.ExportEngineKey)
 	}
 	return &agentv1.CommandResult{CommandId: id, Status: agentv1.CommandStatus_COMMAND_STATUS_INVALID_ARGUMENT, Message: "unknown command"}
+}
+
+// peerCommand tells a mailbox peer command (EnsurePeer, RevokePeer,
+// Reconcile) from the others.
+func peerCommand(cmd *agentv1.ConnectResponse) bool {
+	switch cmd.GetCommand().(type) {
+	case *agentv1.ConnectResponse_EnsurePeer, *agentv1.ConnectResponse_RevokePeer, *agentv1.ConnectResponse_Reconcile:
+		return true
+	}
+	return false
 }
 
 // precheck validates what a command says without reading the panel.

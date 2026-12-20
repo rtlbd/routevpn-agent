@@ -136,6 +136,9 @@ func newAWG(t *testing.T, st *store.Store, seal *sealing.Key, ids ...string) *aw
 		return ctx.Err() == nil
 	}
 	f.a.proc.jitter = func(d time.Duration) time.Duration { return d }
+	// A full peer_apply bucket (a running Agent's): tests that are about
+	// the bucket set it themselves.
+	f.a.proc.sync.pace = pacer{tokens: applyBurst, last: f.clock.Now()}
 	return f
 }
 
