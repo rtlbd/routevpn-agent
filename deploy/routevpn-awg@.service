@@ -1,0 +1,73 @@
+[Unit]
+Description=RouteVPN AmneziaWG engine %i (amneziawg-go, userspace)
+Documentation=https://github.com/rtlbd/routevpn-agent/blob/main/docs/security.md
+# The network baseline first, always (N6): the helper's check refuses to
+# start the engine unless the loaded table matches the configuration.
+Requires=routevpn-netbase.service
+After=routevpn-netbase.service network-online.target
+Wants=network-online.target
+# Deliberately no PartOf=/BindsTo= on routevpn-agent.service (E12): the
+# engine keeps forwarding while the Agent restarts or is upgraded.
+
+[Service]
+Type=simple
+User=routevpn-awg
+Group=routevpn-awg
+# Root, before the engine (the `+` prefix): validates the interface name and
+# its configuration, refuses an existing interface that is not a TUN,
+# checks /run/amneziawg, verifies the nftables table and its digest, sets
+# accept_ra=2 on UPLINK6, then enables forwarding (N7).
+ExecStartPre=+/usr/local/libexec/routevpn/routevpn-awg-helper check %i
+# As the engine user: binds /run/amneziawg/%i.sock with mode 0660 and
+# listens on it, then execs `/usr/local/libexec/routevpn/amneziawg-go -f %i`
+# in the same process with WG_UAPI_FD=3 (U2). The pinned engine stops when
+# anything changes its socket's attributes (inotify IN_ATTRIB), so the mode
+# cannot be set after it started; SO_PEERCRED still names the engine (U4).
+ExecStart=/usr/local/libexec/routevpn/routevpn-awg-helper exec %i
+# As the engine user with the ambient CAP_NET_ADMIN (no `+`, E10): waits up
+# to 10 s for the interface and the UAPI socket, sets the tunnel address,
+# the MTU and the link up, and checks the socket is 0660 in routevpn-uapi.
+ExecStartPost=/usr/local/libexec/routevpn/routevpn-awg-helper ifup %i
+Environment=WG_PROCESS_FOREGROUND=1 LOG_LEVEL=error
+Restart=always
+RestartSec=2
+
+# CAP_NET_ADMIN only: the engine creates its TUN and sets its MTU
+# (SIOCSIFMTU). The engine user is not in routevpn-uapi.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+# No RuntimeDirectory= (E9): the socket directory comes from tmpfiles
+# (routevpn-awg.conf) and must exist; no `-`, so a missing one fails here.
+ReadWritePaths=/run/amneziawg
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+KeyringMode=private
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+PrivateUsers=no
+PrivateNetwork=no
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,8 @@
 # Release: on a version tag on main, test, build the static binaries
-# (linux/amd64, linux/arm64), the installer and SHA256SUMS; build, scan and
+# (linux/amd64, linux/arm64) of the Agent and of the pinned AmneziaWG engine
+# (amneziawg-go, built twice and compared with deploy/engine.lock,
+# govulncheck -mode=binary), the installer, the awg units and helper, and
+# SHA256SUMS; build, scan and
 # push the container image ghcr.io/<owner>/<repo>:<tag> (both
 # architectures, from the same binaries) and the release-files image
 # ghcr.io/<owner>/<repo>-release:<tag> (the release's files, for a Core's
@@ -78,19 +81,52 @@ jobs:
       - name: Tests
         run: go test -race -count=1 ./...
       - name: Build
+        # make dist also builds amneziawg-go from the pinned tag and commit
+        # and fails unless it equals deploy/engine.lock (engine-check).
         run: make dist VERSION="${TAG#v}"
+      - name: The engine build is reproducible (S1)
+        # A second and third build (another path, an empty build cache) must
+        # give the same files: they replace dist's and are checked against
+        # deploy/engine.lock and SHA256SUMS again.
+        run: |
+          make engine-repro
+          (cd dist && sha256sum -c --strict SHA256SUMS)
+      - name: install.sh pins the engine build
+        run: sh deploy/check-engine-lock.sh
+      - name: govulncheck on the engine binaries
+        run: make vuln-engine
       - name: Verify the binary reports its version
         run: '[ "$(./dist/routevpn-agent-linux-amd64 version)" = "${TAG#v}" ]'
+      - name: The release files
+        # One list (the Makefile's RELEASE_FILES) for the attestation check
+        # below, the upload and the release-files image.
+        run: |
+          list=$(make -s print-release-files)
+          echo "RELEASE_FILES=$list" >> "$GITHUB_ENV"
+          [ "$(printf '%s\n' $list | LC_ALL=C sort)" = "$(sed 's/^[0-9a-f]*  //' dist/SHA256SUMS | LC_ALL=C sort)" ] ||
+            { echo "SHA256SUMS does not list exactly the release files"; exit 1; }
       - name: Attest build provenance of the files
         if: vars.ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
+          # Every file of RELEASE_FILES (checked in the next step) and SHA256SUMS.
           subject-path: |
             dist/routevpn-agent-linux-amd64
             dist/routevpn-agent-linux-arm64
             dist/install.sh
             dist/routevpn-agent.service
+            dist/amneziawg-go-linux-amd64
+            dist/amneziawg-go-linux-arm64
+            dist/routevpn-awg@.service
+            dist/routevpn-netbase.service
+            dist/routevpn-awg-helper.sh
+            dist/routevpn-awg.tmpfiles.conf
             dist/SHA256SUMS
+      - name: The attestation covers every release file
+        run: |
+          attested="routevpn-agent-linux-amd64 routevpn-agent-linux-arm64 install.sh routevpn-agent.service amneziawg-go-linux-amd64 amneziawg-go-linux-arm64 routevpn-awg@.service routevpn-netbase.service routevpn-awg-helper.sh routevpn-awg.tmpfiles.conf"
+          [ "$(printf '%s\n' $attested | LC_ALL=C sort)" = "$(printf '%s\n' $RELEASE_FILES | LC_ALL=C sort)" ] ||
+            { echo "the attestation's subject-path list differs from the Makefile's RELEASE_FILES"; exit 1; }
       - name: Image name and job-local Docker configuration
         # DOCKER_CONFIG goes to every later step (the attest action pushes
         # with these credentials) and is removed at the end.
@@ -187,7 +223,8 @@ jobs:
             verify="Verify a download: gh attestation verify FILE --repo $GITHUB_REPOSITORY; the image: gh attestation verify oci://$IMAGE@$DIGEST --repo $GITHUB_REPOSITORY."
           fi
           notes="Install or upgrade: see docs/install.md. Container image: $IMAGE:$TAG ($IMAGE@$DIGEST). For a Core (AGENT_RELEASE_IMAGE): $IMAGE-release:$TAG ($IMAGE-release@$RELEASE_DIGEST). $verify"
-          files=(dist/routevpn-agent-linux-amd64 dist/routevpn-agent-linux-arm64 dist/install.sh dist/routevpn-agent.service dist/SHA256SUMS)
+          files=()
+          for f in $RELEASE_FILES SHA256SUMS; do files+=("dist/$f"); done
           if body=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.body // ""' 2>/dev/null); then
             # A release for the tag exists already (published by hand, or by
             # an earlier run): add the files, replacing any of the same name,

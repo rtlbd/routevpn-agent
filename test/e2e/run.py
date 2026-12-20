@@ -29,6 +29,19 @@ administrator changes the settings, the Agent applies them, the old
 configuration stops working, the customer is e-mailed, and the configuration
 the Core issues again (with the device key it keeps, ADR-0034) works through
 the official client. Nothing here is mocked.
+
+E2E_ENGINE=awg (Phase 1, main_awg): the node runs the direct AmneziaWG
+engine instead: the pinned amneziawg-go as routevpn-awg under the deploy/
+helper and its nftables baseline (test/awg/engine-image.sh, rv-supervise
+standing in for systemd), and the Agent (ENGINE_BACKEND=awg) in the node's
+network namespace as routevpn-agent, a member of routevpn-uapi. Enrolment,
+the engine in sync with the Core's key and settings, the official client on
+the configuration as issued (handshake and 2 MiB), a second device added and
+revoked without disturbing the first device's session (no session reset, as
+3x-ui has), drift, an engine restart (the Agent restores the peers), an
+Agent restart that leaves the engine alone, revocation, a settings change,
+and the logs. It passes only with the engine built into the Agent
+(internal/engine/awg wired in cmd/routevpn-agent/awg.go).
 """
 import base64
 import hashlib
@@ -55,7 +68,10 @@ MAILPIT = os.environ["E2E_MAILPIT"]    # e.g. http://127.0.0.1:18025
 PROJECT = os.environ["COMPOSE_PROJECT_NAME"]
 CORE_DIR = os.environ["CORE_DIR"]
 AGENT_IMAGE = os.environ["AGENT_IMAGE"]  # the Agent's release image (Dockerfile)
-XUI_IMAGE = os.environ["XUI_IMAGE"]
+ENGINE = os.environ.get("E2E_ENGINE", "xui")
+XUI_IMAGE = os.environ.get("XUI_IMAGE", "")  # E2E_ENGINE=xui
+ENGINE_IMAGE = os.environ.get("ENGINE_IMAGE", "")  # E2E_ENGINE=awg: test/awg/engine-image.sh
+AGENT_BIN = os.environ.get("AGENT_BIN", "")  # E2E_ENGINE=awg: this checkout's Agent binary
 AWG_IMAGE = os.environ["AWG_IMAGE"]    # the official AmneziaWG client (test/awg/image.sh)
 WORK = os.environ["E2E_WORK"]
 CURL = "curlimages/curl:8.17.0"
@@ -68,6 +84,8 @@ if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", PREFIX) or not re.fullmatch(r"10
 NET = f"{PREFIX}-tun"
 NODE, AGENT, CLIENT, SINK = f"{PREFIX}-node", f"{PREFIX}-agent", f"{PREFIX}-client", f"{PREFIX}-sink"
 OFFICIAL, FAR = f"{PREFIX}-awg", f"{PREFIX}-far"
+if ENGINE not in ("xui", "awg") or (ENGINE == "xui" and not XUI_IMAGE) or (ENGINE == "awg" and not (ENGINE_IMAGE and AGENT_BIN)):
+    raise SystemExit("e2e: E2E_ENGINE must be xui (with XUI_IMAGE) or awg (with ENGINE_IMAGE and AGENT_BIN)")
 NODE_IP, CLIENT_IP, SINK_IP, OFFICIAL_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f"{NET_BASE}.30", f"{NET_BASE}.40"
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
@@ -481,6 +499,8 @@ def main():
           and "node gateway nodegw:9443: TLS 1.3" in out, "routevpn-agent check: panel, engine and gateway")
     out = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/etc/routevpn-agent/token"],
                          capture_output=True, text=True)
+    if out.returncode != 0 or node_id not in out.stdout:
+        print(out.stdout + out.stderr)
     check(out.returncode == 0 and node_id in out.stdout, f"enrolled as node {node_id}")
     as_root("rm", os.path.join(cfgdir, "token"))
     again = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/dev/null"], capture_output=True, text=True)
@@ -833,20 +853,490 @@ def main():
     print(f"\ne2e: {sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
 
 
+# --- E2E_ENGINE=awg: the direct AmneziaWG engine (Phase 1) -------------------
+
+AWG_IFACE = "rvawg0"
+# The engine's UDP port, in the node container's own network namespace (the
+# host's UDP 51820 and its wg*/awg* interfaces are never touched).
+AWG_PORT = 41820
+AWG_V4 = "10.200.70.0/24"  # inside the Phase 1 fleet range 10.200.0.0/16
+AWG_SOCK = f"/run/amneziawg/{AWG_IFACE}.sock"
+AWG_HELPER = "/usr/local/libexec/routevpn/routevpn-awg-helper"
+# The far network stands for the internet. The node's baseline (deploy/'s
+# table inet routevpn_awg) drops tunnel traffic to private and special
+# ranges, so it is a public range here: internal (Docker routes nothing out
+# of it) and the test's own /24.
+FAR_BASE = "11.251." + NET_BASE.split(".")[2]
+FAR_NODE_IP, FAR_SINK_IP = f"{FAR_BASE}.10", f"{FAR_BASE}.30"
+OFFICIAL2, OFFICIAL2_IP = f"{PREFIX}-awg2", f"{NET_BASE}.41"
+# What one file system holds on a real node, as volumes the node's
+# container (engine, helper) and the Agent's container share.
+VOL_ETC, VOL_STATE, VOL_SOCK = f"{PREFIX}-etc", f"{PREFIX}-state", f"{PREFIX}-sock"
+IPV6 = os.path.exists("/proc/sys/net/ipv6")
+
+
+def in_node(*cmd, input=None, user="0", check_rc=True):
+    return sh("docker", "exec", "-i", "-u", user, NODE, *cmd, input=input, check_rc=check_rc)
+
+
+def node_put(path, content, mode, owner="root:root"):
+    """Writes a file in the node as install.sh does: whole, then renamed."""
+    in_node("sh", "-c", 'umask 077; t=$(mktemp "$0.XXXXXX") && cat > "$t" && chown "$1" "$t" && chmod "$2" "$t" && mv -f "$t" "$0"',
+            path, owner, mode, input=content)
+
+
+# A UAPI client in perl (perl-base is in the node image: the helper needs
+# it). The request comes on stdin; the reply ends with errno=N.
+UAPI_PL = r'''use strict; use Socket qw(PF_UNIX SOCK_STREAM pack_sockaddr_un);
+socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die "socket: $!\n";
+connect($s, pack_sockaddr_un($ARGV[0])) or die "connect $ARGV[0]: $!\n";
+my $req = do { local $/; <STDIN> };
+while (length $req) { my $n = syswrite($s, $req); die "write: $!\n" unless defined $n; substr($req, 0, $n, ""); }
+while (my $l = <$s>) { print $l; last if $l =~ /^errno=/; }
+'''
+
+
+def uapi(req, user="0"):
+    return in_node("perl", "-e", UAPI_PL, AWG_SOCK, input=req, user=user)
+
+
+def b64_of_hex(h):
+    return base64.b64encode(bytes.fromhex(h)).decode()
+
+
+def engine_state():
+    """The engine as `get` shows it. The private key is kept only to derive
+    the public key and to look for it in the logs."""
+    st = {"public_key": None, "private_hex": None, "listen_port": None, "params": {}, "peers": {}, "errno": None}
+    peer = None
+    for line in uapi("get=1\n\n").splitlines():
+        k, _, v = line.partition("=")
+        if k == "errno":
+            st["errno"] = int(v)
+        elif k == "public_key":
+            peer = st["peers"].setdefault(b64_of_hex(v), {"allowed": [], "hs": 0, "rx": 0, "tx": 0})
+        elif peer is not None:
+            if k == "allowed_ip":
+                peer["allowed"].append(v)
+            elif k == "last_handshake_time_sec":
+                peer["hs"] = int(v)
+            elif k in ("rx_bytes", "tx_bytes"):
+                peer[k[:2]] = int(v)
+        elif k == "private_key":
+            st["private_hex"] = v
+            pub = X25519PrivateKey.from_private_bytes(bytes.fromhex(v)).public_key()
+            st["public_key"] = base64.b64encode(pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+        elif k == "listen_port":
+            st["listen_port"] = int(v)
+        elif k:
+            st["params"][k] = v
+    if st["errno"] != 0:
+        raise RuntimeError(f"get: errno={st['errno']}")
+    return st
+
+
+def engine_params_are(st, pairs):
+    """The engine runs pairs (an absent parameter is 0)."""
+    return all(st["params"].get(k.lower(), "0") == v for k, v in pairs)
+
+
+def engine_pid():
+    return in_node("pgrep", "-x", "amneziawg-go").strip()
+
+
+def engine_in_sync_awg(admin, node_id, generation=None):
+    e = engine_status(admin, node_id)
+    if e and e["state"] == "in_sync" and (generation is None or e["applied_generation"] == generation):
+        return e
+    return None
+
+
+def no_reconcile_pending(node_id):
+    q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status IN ('pending', 'running') "
+         f"AND payload->>'node_id' = '{node_id}'")
+    wait("no reconciliation pending in the Core", lambda: core_sql(q) == "0", 90, 2)
+
+
+def wait_periodic(node_id):
+    """Lets this 15-minute bucket's periodic reconciliation finish first, so
+    a repair after it comes from the Agent's drift report."""
+    def done():
+        if 900 - time.time() % 900 < 120:
+            return None  # too close to the next bucket
+        q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'periodic' "
+             f"AND payload->>'node_id' = '{node_id}' AND created_at >= date_bin('15 minutes', now(), 'epoch')")
+        return int(core_sql(q)) > 0
+    wait("this bucket's periodic reconciliation", done, 360, 3)
+
+
+def official_up_awg(name, ip, conf):
+    """The official client (amneziawg-go, awg-quick) in its own container on
+    conf, as a Linux customer would bring it up."""
+    if not IPV6 and "::/0" in conf:
+        n = len(conf.splitlines())
+        conf = conf.replace("AllowedIPs = 0.0.0.0/0, ::/0\n", "AllowedIPs = 0.0.0.0/0\n")
+        check(len(conf.splitlines()) == n and "::/0" not in conf,
+              "this kernel has no IPv6 (ipv6.disable=1): the configuration's IPv6 route is left out")
+    conf_dir = os.path.join(WORK, name)
+    sh("docker", "rm", "-f", name, check_rc=False)
+    shutil.rmtree(conf_dir, ignore_errors=True)
+    os.makedirs(conf_dir, mode=0o700)
+    old = os.umask(0o077)
+    try:
+        with open(os.path.join(conf_dir, "awg0.conf"), "w") as f:
+            f.write(conf)
+    finally:
+        os.umask(old)
+    sh("docker", "run", "-d", "--name", name, "--network", NET, "--ip", ip, "--cap-add", "NET_ADMIN",
+       "--device", "/dev/net/tun", "--security-opt", "systempaths=unconfined",
+       *(["--sysctl", "net.ipv6.conf.all.disable_ipv6=0"] if IPV6 else []),
+       "-v", f"{conf_dir}:/etc/amnezia/amneziawg:ro", AWG_IMAGE,
+       "sh", "-c", "awg-quick up awg0 && exec sleep infinity")
+    wait(f"awg-quick in {name}", lambda: client_exec(name, "awg", "show", "awg0", "public-key").returncode == 0 or None, 30)
+
+
+def client_exec(name, *cmd):
+    return subprocess.run(["docker", "exec", name, *cmd], capture_output=True, text=True)
+
+
+def far_via(name, path, max_time=10):
+    return client_exec(name, "curl", "-s", "--max-time", str(max_time), "-o", "/dev/null", "-w", "%{http_code} %{size_download}",
+                       f"http://{FAR_SINK_IP}:8000/{path}").stdout.strip()
+
+
+def far_ok(name, path="hello.txt"):
+    return (lambda s: s if s.startswith("200 ") else None)(far_via(name, path))
+
+
+def client_handshake(name):
+    hs = client_exec(name, "awg", "show", "awg0", "latest-handshakes").stdout.split()
+    return int(hs[1]) if len(hs) == 2 else 0
+
+
+def main_awg():
+    os.makedirs(WORK, exist_ok=True)
+    for f in ("deploy/routevpn-awg-helper.sh", "deploy/routevpn-awg.tmpfiles.conf"):
+        if not os.path.isfile(f):
+            raise SystemExit(f"e2e: E2E_ENGINE=awg needs {f} (the Phase 1 deploy files)")
+    step("setup (awg): networks, the node with the pinned engine and its baseline, the HTTP sink")
+    for c in (AGENT, OFFICIAL, OFFICIAL2, SINK, NODE):
+        sh("docker", "rm", "-f", c, check_rc=False)
+    for n in (NET, FAR):
+        sh("docker", "network", "rm", n, check_rc=False)
+    for v in (VOL_ETC, VOL_STATE, VOL_SOCK):
+        sh("docker", "volume", "rm", "-f", v, check_rc=False)
+    sh("docker", "network", "create", "--subnet", f"{NET_BASE}.0/24", NET)
+    sh("docker", "network", "create", "--internal", "--subnet", f"{FAR_BASE}.0/24", FAR)
+    os.makedirs(os.path.join(WORK, "www"), exist_ok=True)
+    blob = os.urandom(2 * 1024 * 1024)
+    with open(os.path.join(WORK, "www", "blob"), "wb") as f:
+        f.write(blob)
+    with open(os.path.join(WORK, "www", "hello.txt"), "w") as f:
+        f.write("hello\n")
+    sh("docker", "run", "-d", "--name", SINK, "--network", FAR, "--ip", FAR_SINK_IP, "-v", f"{WORK}/www:/www:ro",
+       "python:3.13-alpine", "python", "-m", "http.server", "8000", "-d", "/www")
+    # The node: rv-supervise runs the engine as routevpn-awg@rvawg0.service
+    # does (helper check as root, the engine as routevpn-awg with
+    # CAP_NET_ADMIN only, helper ifup), once the files below are in place.
+    sh("docker", "run", "-d", "--name", NODE, "--network", NET, "--ip", NODE_IP, "--cap-add", "NET_ADMIN",
+       "--device", "/dev/net/tun", "--security-opt", "systempaths=unconfined",
+       "-v", f"{VOL_ETC}:/etc/routevpn-agent", "-v", f"{VOL_STATE}:/var/lib/routevpn-agent", "-v", f"{VOL_SOCK}:/run/amneziawg",
+       "--entrypoint", "sh", ENGINE_IMAGE, "-c", f"while [ ! -e /run/rv-go ]; do sleep 0.2; done; exec rv-supervise {AWG_IFACE}")
+    sh("docker", "network", "connect", f"{PROJECT}_agents", NODE)
+    sh("docker", "network", "connect", "--ip", FAR_NODE_IP, FAR, NODE)
+    # What install.sh --engine awg lays out (Debian makes /dev/net/tun 0666;
+    # some Docker hosts pass it as 0600).
+    in_node("chmod", "0666", "/dev/net/tun")
+    sh("docker", "cp", "deploy/routevpn-awg-helper.sh", f"{NODE}:{AWG_HELPER}")
+    sh("docker", "cp", "deploy/routevpn-awg.tmpfiles.conf", f"{NODE}:/usr/lib/tmpfiles.d/routevpn-awg.conf")
+    in_node("sh", "-c", f"chown root:root {AWG_HELPER} /usr/lib/tmpfiles.d/routevpn-awg.conf && chmod 0755 {AWG_HELPER}"
+            " && chmod 0644 /usr/lib/tmpfiles.d/routevpn-awg.conf"
+            " && chown root:routevpn-agent /etc/routevpn-agent && chmod 0750 /etc/routevpn-agent"
+            " && chown root:root /etc/routevpn-agent/awg && chmod 0755 /etc/routevpn-agent/awg"
+            " && chown routevpn-agent:routevpn-agent /var/lib/routevpn-agent && chmod 0700 /var/lib/routevpn-agent")
+    uplink = in_node("ip", "-o", "-4", "addr", "show", "to", f"{FAR_NODE_IP}/32").split()[1]
+    node_put("/etc/routevpn-agent/awg/netbase.conf", f"UPLINK4={uplink}\n", "0644")
+    node_put(f"/etc/routevpn-agent/awg/{AWG_IFACE}.conf", f"LISTEN_PORT={AWG_PORT}\nIPV4_SUBNET={AWG_V4}\nMTU=1420\n", "0644")
+    in_node(AWG_HELPER, "netbase", "up")
+    in_node("touch", "/run/rv-go")
+    mode = wait("the engine's UAPI socket", lambda: in_node("sh", "-c", f'[ -S {AWG_SOCK} ] && stat -c "%U:%G %a" {AWG_SOCK}',
+                                                           check_rc=False).strip() or None, 30, 0.5)
+    check(mode == "routevpn-awg:routevpn-uapi 660", f"the engine runs, its socket {mode} (0660 routevpn-awg:routevpn-uapi)")
+    check("chain from_customer" in in_node("nft", "list", "table", "inet", "routevpn_awg"), "the baseline table inet routevpn_awg is loaded")
+    st = engine_state()
+    check(st["private_hex"] is None and not st["peers"], "a new engine: no key and no peer until the Agent sets it up")
+
+    step("Core: superadmin, engine settings, node, IP pool, enrolment token")
+    admin = admin_session()
+    # The engine starts without a key and without settings; the Core's
+    # settings are what it runs (ADR-0035). The test saves its own first, so
+    # the Core generates the node's key and the Agent pushes both. (Adopting
+    # an awg node's own key is not covered here.)
+    save_settings(admin, BASE_PARAMS)
+    key_source = "generated"
+    region = "sg-e2e" + secrets.token_hex(3)
+    node_id = api("POST", "/api/v1/admin/nodes", admin, {"name": "agent-awg-" + region, "country_code": "SG", "city": "Singapore",
+                  "region_code": region, "public_host": NODE_IP, "vpn_port": AWG_PORT, "max_peers": 100,
+                  "bandwidth_mbps": 1000})["id"]
+    api("PUT", f"/api/v1/admin/nodes/{node_id}/engines/default/ip-pools/ipv4", admin, {"cidr": AWG_V4})
+    token = api("POST", f"/api/v1/admin/nodes/{node_id}/enrolment-token", admin)["token"]
+
+    step("Agent (ENGINE_BACKEND=awg): check, enrol, run")
+    # Laid out as install.sh --engine awg does: /etc/routevpn-agent
+    # root:routevpn-agent 0750, agent.conf 0640, the state the Agent's own.
+    with open(os.path.join(CORE_DIR, "secrets/pki/root/root.crt")) as f:
+        node_put("/etc/routevpn-agent/core-ca.pem", f.read(), "0644")
+    node_put("/etc/routevpn-agent/agent.conf", "CORE_ADDR=nodegw:9443\nCORE_CA_FILE=/etc/routevpn-agent/core-ca.pem\n"
+             f"ENGINE_BACKEND=awg\nAWG_ENGINES=default={AWG_IFACE}\n"
+             "HANDSHAKE_INTERVAL=5s\nUSAGE_INTERVAL=10s\nDRIFT_INTERVAL=30s\nLOG_LEVEL=info\n", "0640", "root:routevpn-agent")
+    node_put("/etc/routevpn-agent/token", token + "\n", "0600", "routevpn-agent:routevpn-agent")
+    # The Agent as under systemd: its own user, in routevpn-uapi (Docker
+    # takes the supplementary groups from the image's /etc/group), no
+    # capability, the sockets read-only (ProtectSystem=strict). nocopy:
+    # Docker fills an empty volume from the image on every mount, owner and
+    # mode included, which would undo the chown of the state directory.
+    agent_args = ["-u", "routevpn-agent", "--network", f"container:{NODE}", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                  "-v", f"{VOL_ETC}:/etc/routevpn-agent:ro,nocopy", "-v", f"{VOL_STATE}:/var/lib/routevpn-agent:nocopy",
+                  "-v", f"{VOL_SOCK}:/run/amneziawg:ro,nocopy", "-v", f"{AGENT_BIN}:/usr/local/bin/routevpn-agent:ro",
+                  "--entrypoint", "/usr/local/bin/routevpn-agent", ENGINE_IMAGE]
+    run = ["docker", "run", "--rm", *agent_args]
+    out = subprocess.run(run + ["check", "--config", "/etc/routevpn-agent/agent.conf"], capture_output=True, text=True)
+    print(out.stdout + out.stderr)
+    check("AmneziaWG engines" in out.stdout and "engine user routevpn-awg" in out.stdout
+          and f'engine "default": {AWG_IFACE}, UDP port {AWG_PORT}, {AWG_V4}, no IPv6, MTU 1420' in out.stdout
+          and "node gateway nodegw:9443: TLS 1.3" in out.stdout, "routevpn-agent check: engine, users, socket and gateway")
+    out = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/etc/routevpn-agent/token"],
+                         capture_output=True, text=True)
+    if out.returncode != 0 or node_id not in out.stdout:
+        print(out.stdout + out.stderr)
+    check(out.returncode == 0 and node_id in out.stdout, f"enrolled as node {node_id}")
+    in_node("rm", "/etc/routevpn-agent/token")
+    again = subprocess.run(run + ["enroll", "--config", "/etc/routevpn-agent/agent.conf", "--token-file", "/dev/null"],
+                           capture_output=True, text=True)
+    check(again.returncode != 0 and "already enrolled" in again.stderr, "a second enrolment is refused without --force")
+    sh("docker", "rm", "-f", AGENT, check_rc=False)
+    sh("docker", "run", "-d", "--name", AGENT, *agent_args, "run", "--config", "/etc/routevpn-agent/agent.conf")
+
+    def healthy():
+        n = api("GET", f"/api/v1/admin/nodes/{node_id}", admin)
+        return n if n.get("health") == "healthy" and n.get("engine") else None
+    n = wait("the node to become healthy with its engine reported", healthy, 60)
+    eng = n["engine"]
+    check(eng.get("ipv4_subnet") == AWG_V4 and not eng.get("ipv6_subnet") and eng.get("listen_port") == AWG_PORT,
+          f"the Core holds the engine as reported: {eng.get('ipv4_subnet')} {eng.get('ipv6_subnet')} port {eng.get('listen_port')}")
+
+    step("the engine runs the Core's key and settings")
+    e = wait("the node's engine to be in sync with the Core", lambda: engine_in_sync_awg(admin, node_id), 90, 2)
+    check(e["managed"] and e["connected"] and e["key_source"] == key_source,
+          f"the engine is managed by the Core, its key {e['key_source']} (expected {key_source})")
+    st = engine_state()
+    server_pub = st["public_key"]
+    check(server_pub is not None and engine_params_are(st, BASE_PARAMS), f"the Agent put a key and the Core's settings into the engine ({st['params']})")
+    bound = in_node("sh", "-c", f"grep -ci ':{AWG_PORT:04X} ' /proc/net/udp /proc/net/udp6 2>/dev/null || true")
+    print(f"  (the engine's get reports listen_port {st['listen_port']}; UDP {AWG_PORT} in /proc/net/udp*: {bound.split()})")
+    reported = {p["key"]: p["value"] for p in api("GET", f"/api/v1/admin/nodes/{node_id}", admin)["engine"]["params"]}
+    check(reported == reported_form(BASE_PARAMS), f"the engine reports the test's parameters ({reported})")
+    api("POST", f"/api/v1/admin/nodes/{node_id}/enable", admin)
+
+    step("a customer connects a device; the official client on the configuration as issued")
+    cust, cust_id = customer()
+    plan = api("POST", "/api/v1/admin/plans", admin, {"code": "e2e-awg-" + secrets.token_hex(3), "name": "Agent awg e2e",
+                                                     "duration_days": 30, "device_limit": 2})["id"]
+    api("POST", "/api/v1/admin/subscriptions", admin, {"user_id": cust_id, "plan_id": plan})
+    priv, pub = keypair()
+    dev = api("POST", "/api/v1/devices", cust, {"name": "Laptop", "platform": "linux", "public_key": pub})["id"]
+    conn_id = wait("an eligible server", lambda: api("POST", "/api/v1/vpn/connect", cust, {"device_id": dev, "region_code": region}), 60, 2)["id"]
+    view = wait("the connection to become active", lambda: (lambda v: v if v["status"] == "active" else None)(
+        api("GET", f"/api/v1/vpn/connections/{conn_id}", cust)), 60)
+    cfg = view["config"]
+    addr1 = AWG_V4.rsplit(".", 1)[0] + ".2/32"
+    check(cfg["address"] == addr1 and cfg["endpoint"] == f"{NODE_IP}:{AWG_PORT}" and cfg["server_public_key"] == server_pub
+          and "PrivateKey" not in cfg["text"] and "Jc = 4" in cfg["text"], f"configuration: {cfg['address']} via {cfg['endpoint']}")
+    # Active means applied: the Agent answers after the engine's read-back.
+    peers = engine_state()["peers"]
+    check(set(peers) == {pub} and peers[pub]["allowed"] == [addr1], "the peer is in the engine exactly, when the Core says active")
+    official_up_awg(OFFICIAL, OFFICIAL_IP, cfg["text"].replace("[Interface]\n", f"[Interface]\nPrivateKey = {priv}\n", 1))
+    addrs = client_exec(OFFICIAL, "ip", "-o", "addr", "show", "dev", "awg0").stdout
+    check(f"inet {addr1} " in addrs, f"awg-quick brought the configuration up with its address ({addr1})")
+    dns = client_exec(OFFICIAL, "cat", "/run/resolvconf-awg0").stdout
+    check(all(f"nameserver {d}" in dns for d in cfg["dns"]), "awg-quick handed the configuration's DNS servers to resolvconf")
+    r = wait("HTTP through the official client's tunnel", lambda: far_ok(OFFICIAL), 60, 2)
+    check(r == "200 6", "HTTP through the tunnel to an address beyond the node (NAT to its uplink)")
+    check(client_handshake(OFFICIAL) > 0 and engine_state()["peers"][pub]["hs"] > 0, "the official client and the engine completed a handshake")
+    r = far_via(OFFICIAL, "blob", 30)
+    rx = client_exec(OFFICIAL, "awg", "show", "awg0", "transfer").stdout.split()
+    check(r == f"200 {len(blob)}" and len(rx) == 3 and int(rx[1]) >= len(blob),
+          f"2 MiB downloaded through the tunnel ({r}; received {rx[1] if len(rx) == 3 else '?'} bytes)")
+
+    sessions = wait("the Core to record the session from the Agent's handshake report",
+                    lambda: (lambda s: s if isinstance(s, list) and s else None)(api("GET", "/api/v1/vpn/sessions", cust)), 60, 2)
+    check(len(sessions) >= 1, f"session recorded ({len(sessions)})")
+
+    def usage():
+        u = api("GET", "/api/v1/usage", cust)
+        return u if sum(d["tx_bytes"] for d in u.get("daily") or []) >= len(blob) else None
+    u = wait("the Core to account the downloaded bytes", usage, 90, 3)
+    rx_u, tx_u = sum(d["rx_bytes"] for d in u["daily"]), sum(d["tx_bytes"] for d in u["daily"])
+    check(tx_u >= len(blob) and rx_u < tx_u, f"usage: tx {tx_u} bytes to the client (>= 2 MiB), rx {rx_u} from it: directions right")
+
+    step("a second device connects and is revoked: the first device's session is not disturbed")
+    # A fresh session first, so that the step ends well before the 120 s
+    # rekey (a new handshake would then say nothing).
+    official_up_awg(OFFICIAL, OFFICIAL_IP, cfg["text"].replace("[Interface]\n", f"[Interface]\nPrivateKey = {priv}\n", 1))
+    wait("the first device's tunnel", lambda: far_ok(OFFICIAL), 60, 2)
+    first = engine_state()["peers"][pub]
+    t0, hs_client = time.time(), client_handshake(OFFICIAL)
+    dev2 = api("POST", "/api/v1/devices", cust, {"name": "Phone", "platform": "android"})
+    check(dev2.get("private_key_stored") is True, "a device registered without a public key: the Core generated and keeps its key (ADR-0034)")
+    conn2 = wait("an eligible server", lambda: api("POST", "/api/v1/vpn/connect", cust, {"device_id": dev2["id"], "region_code": region}), 60, 2)["id"]
+    wait("the second connection to become active", lambda: api("GET", f"/api/v1/vpn/connections/{conn2}", cust)["status"] == "active", 60, 0.5)
+    conf2 = api("GET", f"/api/v1/devices/{dev2['id']}/config", cust)["text"]
+    priv2 = next(line.split(" = ", 1)[1] for line in conf2.splitlines() if line.startswith("PrivateKey = "))
+    pub2 = base64.b64encode(X25519PrivateKey.from_private_bytes(base64.b64decode(priv2)).public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+    addr2 = AWG_V4.rsplit(".", 1)[0] + ".3/32"
+    peers = engine_state()["peers"]
+    check(set(peers) == {pub, pub2} and peers[pub2]["allowed"] == [addr2], f"the second peer is in the engine when active ({addr2})")
+    check(far_via(OFFICIAL, "hello.txt", 5) == "200 6", "the first device's tunnel passes traffic at once (no session reset)")
+    official_up_awg(OFFICIAL2, OFFICIAL2_IP, conf2)
+    r = wait("HTTP through the second device's tunnel", lambda: far_ok(OFFICIAL2), 60, 2)
+    check(r == "200 6", "the second device's configuration (with its Core-held key) works")
+    api("POST", f"/api/v1/admin/peers/{conn2}/revoke", admin)
+    wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn2}", cust)["status"] == "revoked", 60, 0.5)
+    check(set(engine_state()["peers"]) == {pub}, "revoked: the second peer is gone from the engine")
+    check_revoked(lambda t: far_via(OFFICIAL2, "hello.txt", t), "the second device's tunnel no longer passes traffic")
+    now = engine_state()["peers"][pub]
+    took = time.time() - t0
+    check(took < 100, f"the step ended {took:.0f} s after the first device's handshake (< 100 s: before any rekey)")
+    check(far_via(OFFICIAL, "hello.txt", 5) == "200 6" and now["hs"] == first["hs"] and client_handshake(OFFICIAL) == hs_client
+          and now["rx"] >= first["rx"] and now["tx"] >= first["tx"],
+          "the first device: the same session throughout (handshake unchanged on both ends, counters not reset)")
+    sh("docker", "rm", "-f", OFFICIAL2)
+
+    step("drift: a managed peer removed from the engine by hand comes back")
+    no_reconcile_pending(node_id)
+    wait_periodic(node_id)
+    mark = len(agent_log_lines())
+    uapi(f"set=1\npublic_key={base64.b64decode(pub).hex()}\nremove=true\n\n")
+    check(pub not in engine_state()["peers"], "peer removed by hand")
+    wait("the Agent to report the drift", lambda: any("peers drifted" in line for line in agent_log_lines()[mark:]), 90, 2)
+    check(True, "the Agent detected the drift and reported it")
+    peer = wait("a reconciliation to restore the peer", lambda: engine_state()["peers"].get(pub), 90, 2)
+    check(peer["allowed"] == [addr1], "peer restored with its address")
+    wait("the tunnel after the repair", lambda: far_ok(OFFICIAL), 60, 2)
+    check(True, "tunnel works again")
+
+    step("the engine is killed: it starts again empty and the Agent restores it")
+    no_reconcile_pending(node_id)
+    since = core_sql("SELECT clock_timestamp()")
+    pid = engine_pid()
+    in_node("pkill", "-KILL", "-x", "amneziawg-go")
+    killed = time.time()
+    st = wait("the engine to be restored", lambda: (lambda s: s if pid != engine_pid() and s["public_key"] == server_pub
+                                                    and pub in s["peers"] else None)(engine_state()), 60, 0.2)
+    check(engine_params_are(st, BASE_PARAMS) and st["peers"][pub]["allowed"] == [addr1] and set(st["peers"]) == {pub},
+          f"a new engine process with the same key, settings and peer, {time.time() - killed:.1f} s after the kill")
+    q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'engine_restarted' "
+         f"AND payload->>'node_id' = '{node_id}' AND created_at >= '{since}'")
+    wait("the Core's engine_restarted reconciliation", lambda: int(core_sql(q)) > 0, 90, 2)
+    check(True, "the Agent reported the restart and the Core reconciled")
+    wait("the tunnel after the engine restart", lambda: far_ok(OFFICIAL), 60, 2)
+    check(True, "tunnel works again after the engine restart")
+
+    step("the Agent restarts and leaves the engine alone")
+    no_reconcile_pending(node_id)
+    pid, before = engine_pid(), engine_state()["peers"][pub]
+    sh("docker", "restart", AGENT)
+    wait("the node to stay healthy", healthy, 60)
+    wait("the engine to be in sync again", lambda: engine_in_sync_awg(admin, node_id), 90, 2)
+    after = engine_state()["peers"][pub]
+    check(engine_pid() == pid and after["rx"] >= before["rx"] and after["tx"] >= before["tx"],
+          "the same engine process and the same peer (counters not reset) after the Agent restart")
+    check(far_via(OFFICIAL, "hello.txt", 5) == "200 6", "the tunnel passes traffic at once")
+
+    step("revoking the connection removes the peer")
+    api("POST", f"/api/v1/admin/peers/{conn_id}/revoke", admin)
+    wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn_id}", cust)["status"] == "revoked", 60, 0.5)
+    check(not engine_state()["peers"], "the peer is gone from the engine when the Core says revoked")
+    check_revoked(lambda t: far_via(OFFICIAL, "hello.txt", t), "the revoked device's tunnel no longer passes traffic")
+    sh("docker", "rm", "-f", OFFICIAL)
+
+    step("engine settings: an administrator changes them, the engine follows")
+    cust3, cust3_id = customer()
+    cust3_email = api("GET", "/api/v1/profile", cust3)["email"]
+    api("POST", "/api/v1/admin/subscriptions", admin, {"user_id": cust3_id, "plan_id": plan})
+    dev3 = api("POST", "/api/v1/devices", cust3, {"name": "Phone", "platform": "android"})["id"]
+    conn3 = wait("an eligible server", lambda: api("POST", "/api/v1/vpn/connect", cust3, {"device_id": dev3, "region_code": region}), 60, 2)["id"]
+    wait("the connection to become active", lambda: api("GET", f"/api/v1/vpn/connections/{conn3}", cust3)["status"] == "active", 60)
+    old_conf = api("GET", f"/api/v1/devices/{dev3}/config", cust3)["text"]
+    priv3 = next((line for line in old_conf.splitlines() if line.startswith("PrivateKey = ")), None)
+    check(priv3 is not None and "Jc = 4\n" in old_conf and f"PublicKey = {server_pub}\n" in old_conf,
+          "the device's complete configuration on the current settings")
+    official_up_awg(OFFICIAL, OFFICIAL_IP, old_conf)
+    check(wait("HTTP through the old configuration", lambda: far_ok(OFFICIAL), 60, 2) == "200 6", "the old configuration works")
+    impact = api("POST", "/api/v1/admin/vpn/settings/preview", admin, {"params": param_list(NEW_PARAMS)})
+    check(not impact["unchanged"] and impact["affected_peers"] >= 1, f"the preview counts the affected connections ({impact['affected_peers']})")
+    base = vpn_settings(admin)["settings"]["generation"]
+    saved_at = time.time()
+    generation, _ = save_settings(admin, NEW_PARAMS)
+    check(generation == base + 1, f"settings saved as generation {generation}")
+    e = wait("the engine to apply the new settings", lambda: engine_in_sync_awg(admin, node_id, generation), 120, 1)
+    check(e["applied_generation"] == generation, f"the engine is in sync at generation {generation} ({time.time() - saved_at:.1f} s after the save)")
+    st = engine_state()
+    check(st["public_key"] == server_pub and engine_params_are(st, NEW_PARAMS), f"the engine runs the new parameters with the same key ({st['params']})")
+    reported = {p["key"]: p["value"] for p in api("GET", f"/api/v1/admin/nodes/{node_id}", admin)["engine"]["params"]}
+    check(reported == reported_form(NEW_PARAMS), "the engine reports the new parameters to the Core")
+    check_revoked(lambda t: far_via(OFFICIAL, "hello.txt", t), "the old configuration no longer passes traffic", stop_within=30)
+    wait("the e-mail asking the customer to download the configuration again",
+         lambda: "Download your RouteVPN configuration again" in mail_subjects(cust3_email), 60, 2)
+    check(True, "the affected customer was e-mailed")
+    new_conf = api("GET", f"/api/v1/devices/{dev3}/config", cust3)["text"]
+    check(priv3 in new_conf.splitlines() and "Jc = 5\n" in new_conf and "H4 = 4400\n" in new_conf and f"PublicKey = {server_pub}\n" in new_conf,
+          "the new configuration: the same device key, the new parameters")
+    official_up_awg(OFFICIAL, OFFICIAL_IP, new_conf)
+    check(wait("HTTP through the new configuration", lambda: far_ok(OFFICIAL), 60, 2) == "200 6", "the new configuration works")
+    r = far_via(OFFICIAL, "blob", 30)
+    check(r == f"200 {len(blob)}", f"2 MiB downloaded on the new configuration ({r})")
+    api("POST", f"/api/v1/admin/peers/{conn3}/revoke", admin)
+    wait("the connection to be revoked", lambda: api("GET", f"/api/v1/vpn/connections/{conn3}", cust3)["status"] == "revoked", 60)
+    sh("docker", "rm", "-f", OFFICIAL)
+
+    step("logs")
+    logs = agent_logs()
+    r = subprocess.run(["docker", "logs", NODE], capture_output=True, text=True)
+    node_logs = r.stdout + r.stderr
+    server_hex = engine_state()["private_hex"]
+    keys = [priv, priv2, priv3.split(" = ", 1)[1], b64_of_hex(server_hex)]
+    forms = [token] + keys + [base64.b64decode(k).hex() for k in keys]
+    check(not any(s in logs or s in node_logs for s in forms),
+          "no enrolment token, device or server private key (base64 or hex) in the Agent's or the engine's logs")
+    errors = [line for line in logs.splitlines() if "level=ERROR" in line]
+    check(not errors, f"no ERROR lines in the Agent's log ({len(errors)})")
+    print("\n".join(line for line in logs.splitlines() if "level=WARN" in line)[:2000])
+
+    print(f"\ne2e (awg): {sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
+
+
 if __name__ == "__main__":
     try:
-        main()
+        main_awg() if ENGINE == "awg" else main()
     except BaseException:
         # The containers are removed below: show the Agent's log first.
         r = subprocess.run(["docker", "logs", "--tail", "80", AGENT], capture_output=True, text=True)
         print(f"\n--- the Agent's last log lines ({AGENT}) ---\n{r.stdout}{r.stderr}", flush=True)
+        if ENGINE == "awg":
+            r = subprocess.run(["docker", "logs", "--tail", "40", NODE], capture_output=True, text=True)
+            print(f"\n--- the node's last log lines ({NODE}: rv-supervise, helper, engine) ---\n{r.stdout}{r.stderr}", flush=True)
         raise
     finally:
         if os.environ.get("E2E_KEEP") != "1":
-            for c in (AGENT, CLIENT, OFFICIAL, SINK, NODE):
+            for c in (AGENT, CLIENT, OFFICIAL, OFFICIAL2, SINK, NODE):
                 subprocess.run(["docker", "rm", "-f", c], capture_output=True)
             for n in (NET, FAR):
                 subprocess.run(["docker", "network", "rm", n], capture_output=True)
+            if ENGINE == "awg":
+                for v in (VOL_ETC, VOL_STATE, VOL_SOCK):
+                    subprocess.run(["docker", "volume", "rm", "-f", v], capture_output=True)
         # run.sh removes the work directory next, as the caller, who cannot
         # remove the Agent's directories (as_root). They go with E2E_KEEP=1
         # too, like the rest of the work directory.

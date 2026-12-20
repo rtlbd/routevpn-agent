@@ -16,6 +16,11 @@
 #   XUI_DIR               an extracted 3x-ui v3.12.0 release (else downloaded)
 #   AWG_IMAGE             an image built by test/awg/image.sh (else built here)
 #   E2E_KEEP=1            keep the containers afterwards (not the work directory)
+#   E2E_ENGINE            xui (default): the 3x-ui node; awg: the direct
+#                         AmneziaWG engine (Phase 1): the engine image of
+#                         test/awg/engine-image.sh with deploy/'s helper, the
+#                         Agent installed in it as under systemd (main_awg in
+#                         run.py)
 set -eu
 cd "$(dirname "$0")/../.."
 CORE_DIR=$(cd "${CORE_DIR:-../routevpn-core}" && pwd)
@@ -44,7 +49,20 @@ chmod 755 "$work"
 mkdir "$work/image"
 CGO_ENABLED=0 go build -trimpath -o "$work/image/routevpn-agent-linux-$arch" ./cmd/routevpn-agent
 docker build -q --platform "linux/$arch" -t "$AGENT_IMAGE" -f Dockerfile "$work/image" >/dev/null
-XUI_IMAGE=$(test/xui/image.sh)
+E2E_ENGINE=${E2E_ENGINE:-xui}
+case "$E2E_ENGINE" in
+  xui)
+    XUI_IMAGE=$(test/xui/image.sh)
+    export XUI_IMAGE
+    ;;
+  awg)
+    # The node: the engine image, the deploy/ files and this Agent binary.
+    ENGINE_IMAGE=$(test/awg/engine-image.sh)
+    AGENT_BIN="$work/image/routevpn-agent-linux-$arch"
+    export ENGINE_IMAGE AGENT_BIN
+    ;;
+  *) echo "test-e2e: E2E_ENGINE must be xui or awg" >&2; exit 2 ;;
+esac
 AWG_IMAGE="${AWG_IMAGE:-$(test/awg/image.sh)}"
-export XUI_IMAGE AWG_IMAGE AGENT_IMAGE E2E_WORK="$work/run"
+export E2E_ENGINE AWG_IMAGE AGENT_IMAGE E2E_WORK="$work/run"
 python3 -I test/e2e/run.py

@@ -1,0 +1,33 @@
+[Unit]
+Description=RouteVPN AmneziaWG network baseline (nftables table inet routevpn_awg)
+Documentation=https://github.com/rtlbd/routevpn-agent/blob/main/docs/security.md
+# Loaded early, like nftables.service itself, and after it: nftables.service
+# starts with `flush ruleset` in Debian's /etc/nftables.conf, so this table
+# is loaded again whenever nftables is restarted (PartOf) or reloaded
+# (ReloadPropagatedFrom). Engines Require this unit: no engine interface
+# exists before the table is loaded (N6).
+DefaultDependencies=no
+After=nftables.service systemd-remount-fs.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/etc/routevpn-agent/awg /usr/local/libexec/routevpn
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Render netbase.nft from the engine configurations, `nft -c -f` it, then
+# `nft -f` it: one transaction that replaces only this table and never
+# touches another one. There is no ExecStop: stopping this unit stops the
+# engines (they Require it) and leaves the table loaded; `systemctl stop
+# nftables` flushes the whole ruleset itself, and then the engines are
+# stopped with it. install.sh --uninstall deletes the table after the
+# engines are gone.
+ExecStart=/usr/local/libexec/routevpn/routevpn-awg-helper netbase up
+ExecReload=/usr/local/libexec/routevpn/routevpn-awg-helper netbase up
+UMask=0022
+
+[Install]
+WantedBy=sysinit.target

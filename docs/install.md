@@ -224,6 +224,155 @@ Core's IP pools for each engine ID. Inbounds that are not listed are left
 alone. `--inbound PORT:CIDR` sets `ENGINES=default=PORT` itself when
 `--engines` is not given.
 
+## AmneziaWG nodes without 3x-ui (Phase 1)
+
+`install.sh --engine awg` sets up a node whose engines are the pinned
+userspace **amneziawg-go**, one hardened systemd unit per interface, with
+no 3x-ui. This is the Phase 1 engine of Instant Connect (the Core's
+ADR-0048); it is a gate under test, not a production claim.
+
+- **Debian 13 only** (systemd 257, nftables 1.1, kernel 6.12); the
+  installer refuses anything else.
+- **By hand, from a GitHub release.** The Core's one-command node setup
+  still serves only the 3x-ui files (owner decision 3).
+- The default is unchanged: without `--engine awg` the installer sets up a
+  3x-ui node exactly as described above, and a 3x-ui node never gets any of
+  the files below.
+
+### Before you start
+
+- The node needs `nftables`, `iproute2` and `kmod` (`apt-get install
+  nftables iproute2 kmod`; `perl-base` is always there). Enabling
+  `nftables.service` is your choice; it is never disabled, and
+  `/etc/nftables.conf` is never read or written.
+- Choose for every engine an interface name `rvawg0` to `rvawg15`, a UDP
+  port and an IPv4 subnet inside the fleet range `10.200.0.0/16` (/16 to
+  /29, network address). The port may not be 51820 (WireGuard's and
+  3x-ui's) and must be free; the subnet may not overlap another engine or
+  any address or route of the host (a `wg0`, Docker networks).
+- The installer **refuses** to run while Docker, ufw or firewalld is
+  active, or while any forward chain has a policy of drop (nftables,
+  iptables-nft, loaded legacy iptables), because their verdicts apply to
+  the engines' traffic as well and it never edits them. Make those
+  firewalls accept UDP to the engines' ports and forwarding from and to
+  `rvawg*`, then pass `--allow-host-firewall` (owner decision 6). A cloud
+  firewall or security group must allow the UDP ports too.
+
+### Install
+
+From the release directory (all files of one version; verify
+`SHA256SUMS` and `install.sh` as above):
+
+```sh
+sudo ./install.sh --engine awg --core core.example.com:9443 --ca-file root.crt \
+   --awg rvawg0:51821:10.200.0.0/24 [--uplink eth0] [--token-file FILE]
+```
+
+Several engines: repeat `--awg` and name them for the Core with
+`--engines default=rvawg0,alt=rvawg1`. With one engine its ID is
+`default`. `--uplink` defaults to the interface of the IPv4 default route.
+The 3x-ui options (`--install-xui`, `--secure-panel`, `--inbound`,
+`--open-firewall`, `--panel-*`) are refused with `--engine awg`.
+
+It checks everything first and changes nothing if a check fails:
+Debian 13, the tools, every file against `SHA256SUMS` and the engine also
+against the sha256 pinned in `install.sh` (from `deploy/engine.lock`),
+ports, subnets, the uplink, other firewalls, and that `/run/amneziawg`
+holds no other AmneziaWG interface's socket. Then:
+
+1. creates the groups `routevpn-uapi` and `routevpn-awg`, the system user
+   `routevpn-awg` (no home, no login, not in `routevpn-uapi`), and adds the
+   Agent's user `routevpn-agent` to `routevpn-uapi`;
+2. installs, each through a temporary file and a rename and only when it
+   differs: `/usr/local/libexec/routevpn/amneziawg-go` (root, 0755) and
+   `amneziawg-go.version` (tag and commit), the helper
+   `/usr/local/libexec/routevpn/routevpn-awg-helper`, the units
+   `/etc/systemd/system/routevpn-awg@.service` and
+   `routevpn-netbase.service`, `/usr/lib/tmpfiles.d/routevpn-awg.conf`
+   (`/run/amneziawg`, `routevpn-awg:routevpn-uapi` 2750) and
+   `/etc/modules-load.d/routevpn-awg.conf` (`tun`);
+3. writes `/etc/routevpn-agent/awg/netbase.conf` and one
+   `/etc/routevpn-agent/awg/<iface>.conf` per engine (below);
+4. loads the network baseline (`routevpn-netbase.service`: the nftables
+   table `inet routevpn_awg`), then enables and starts
+   `routevpn-awg@<iface>.service` for every engine;
+5. writes `agent.conf` with `ENGINE_BACKEND=awg` and
+   `AWG_ENGINES=<id>=<iface>,...` (no `XUI_*` key and no `ENGINES`; the
+   `AWG_*` paths and users are the Agent's defaults and are not written),
+   runs `routevpn-agent check`, enrols the node, installs the Agent and
+   starts it.
+
+Running the same command again changes nothing: no file is rewritten,
+nothing is reloaded or restarted. Run without options (as an upgrade) it
+keeps the configuration. An engine is restarted only when the engine
+binary, its unit or its own configuration changed; the baseline is
+reloaded (one nftables transaction, no restart) when the configuration or
+the helper changed; the Agent is restarted when its binary, unit,
+`agent.conf`, an engine configuration or its groups changed. A different
+port, subnet or uplink for an existing engine needs `--reconfigure` (it
+restarts that engine, which drops its peers until the Agent restores
+them).
+
+Adding an engine later: run again with the new `--awg` and
+`--reconfigure --engines ...` for all engines. Removing one by hand:
+`systemctl disable --now routevpn-awg@rvawgN`, delete its `.conf`, then
+`systemctl reload routevpn-netbase` and correct `AWG_ENGINES`.
+
+### Configuration files
+
+Both are `KEY=value` lines (comments with `#`), root-owned, 0644, not
+writable by group or others, at most 4 KiB. They are parsed strictly and
+never sourced: an unknown or repeated key, a malformed value or a wrong
+owner or mode stops the baseline and the engines.
+
+| File | Keys |
+|---|---|
+| `/etc/routevpn-agent/awg/netbase.conf` | `UPLINK4` (required), `UPLINK6` (optional; required by an engine with `IPV6_SUBNET`), `ICMP_ECHO=off\|on` (default off: echo requests to the node through the tunnel are dropped) |
+| `/etc/routevpn-agent/awg/<iface>.conf` | `LISTEN_PORT` (1-65535, unique), `IPV4_SUBNET` (inside 10.200.0.0/16, /16 to /29, network address), `IPV6_SUBNET` (optional, inside fd00::/8, /64 to /120; Phase 1 is IPv4 only), `MTU` (1280-1420, default 1420) |
+
+The engine's own address is the first host of each subnet (`.1`, `::1`).
+The Agent reads the same files (`AWG_CONF_DIR`), and sets the listen port
+over UAPI. After editing a file by hand: `systemctl reload
+routevpn-netbase`, then `systemctl restart routevpn-awg@<iface>`.
+
+### How it runs
+
+- `routevpn-netbase.service` (oneshot, early in boot, after
+  `nftables.service`, before `network-pre.target`) renders
+  `/etc/routevpn-agent/awg/netbase.nft`, checks it with `nft -c -f`, and
+  loads it with `nft -f`: a file that replaces the table
+  `inet routevpn_awg` and nothing else ([security.md](security.md#amneziawg-nodes)).
+  It is `PartOf` and `ReloadPropagatedFrom` `nftables.service`, so
+  `systemctl reload nftables` reloads the table too (Debian's
+  `/etc/nftables.conf` begins with `flush ruleset`).
+- `routevpn-awg@<iface>.service` requires the baseline. Before the engine
+  starts, `routevpn-awg-helper check` (root) refuses a bad name or
+  configuration, an existing non-TUN interface of that name, or a table
+  that is missing, stale or changed since it was loaded; then it enables
+  forwarding. The engine runs as `routevpn-awg` with `CAP_NET_ADMIN` only;
+  its UAPI socket is `/run/amneziawg/<iface>.sock`,
+  `routevpn-awg:routevpn-uapi` 0660. `routevpn-awg-helper ifup` then sets
+  the address, the MTU and the link up.
+- Forwarding is switched on at run time only (no `/etc/sysctl.d` file):
+  `net.ipv4.ip_forward=1`, and with an IPv6 subnet first `accept_ra=2` on
+  `UPLINK6` (an `accept_ra` of 0 is left alone), then
+  `net.ipv6.conf.all.forwarding=1`. The values before the first change are
+  kept in `/var/lib/routevpn-agent/awg-sysctl.prev` for `--uninstall`.
+
+Check it:
+
+```sh
+systemctl status routevpn-netbase 'routevpn-awg@*'
+sudo /usr/local/libexec/routevpn/routevpn-awg-helper netbase check
+sudo nft list table inet routevpn_awg
+ls -l /run/amneziawg          # srw-rw---- routevpn-awg routevpn-uapi <iface>.sock
+journalctl -u 'routevpn-awg@*' -u routevpn-netbase
+```
+
+`systemctl restart nftables` restarts the baseline and, through
+`Requires=`, every engine: their customers reconnect once the Agent has
+restored the peers. Prefer `systemctl reload nftables`.
+
 ## Upgrading
 
 Run the new release's `install.sh` from its directory (no options and no
@@ -252,6 +401,20 @@ Core. The clients the Agent created in 3x-ui stay until the Core revokes
 them or you delete them. 3x-ui stays too, also when `--install-xui`
 installed it (`x-ui uninstall` removes it), and so does
 `/root/routevpn-xui-credentials`.
+
+On an AmneziaWG node it also, in this order: stops and disables every
+`routevpn-awg@<iface>` and `routevpn-netbase`; deletes the table
+`inet routevpn_awg` (only once no `rvawg*` interface is left; otherwise it
+stops and keeps the table); restores the forwarding settings recorded in
+`/var/lib/routevpn-agent/awg-sysctl.prev`, except a setting a sysctl
+configuration file sets or that another interface may need (a `wg0`,
+Docker, a bridge: then it says so and leaves it on); and removes the
+engine binary, the helper, both units, the tmpfiles and modules-load
+entries, `/etc/routevpn-agent/awg` and `/run/routevpn-awg`. The users
+`routevpn-awg`, the groups and `/var/lib/routevpn-agent` stay. Running it
+again changes nothing. It never touches another nftables table, `wg*`
+interfaces, `/etc/wireguard`, `/etc/amnezia`, `/etc/nftables.conf` or
+`/etc/sysctl.conf`.
 
 ## Re-enrolling
 

@@ -5,6 +5,9 @@
 | `make test` | unit tests with the race detector | Go |
 | `make test-xui` | the adapter against the official 3x-ui v3.12.0 release (`internal/engine/xui_integration_test.go`) | Docker; downloads 3x-ui and checks its sha256 (or `XUI_DIR=` an extracted release) |
 | `make test-e2e` | the whole Agent with the real Core, 3x-ui and real AmneziaWG clients, the official Linux client among them (`test/e2e/run.py`) | Docker and the right to use it (no root, no `sudo`: [below](#end-to-end-test)), Go, Python 3 with `cryptography`, a running Core stack; Git and network access to build the official client (`test/awg/image.sh`) |
+| `make test-awg` | the Phase 1 gate on the pinned amneziawg-go: the engine's UAPI semantics, peer changes under traffic, partial failure, crash, scale and the node's network baseline, in containers (`test/awg/run.sh`, [below](#amneziawg-engine-gate)); and `internal/engine/awg`'s integration tests against the real engine when that package is in the tree | Docker (containers with `NET_ADMIN` and `/dev/net/tun`), Go, Git and network access to fetch the engine's source; the Debian archive for the image (or `ENGINE_BASE_IMAGE=`) |
+| `make engine-repro vuln-engine` | amneziawg-go for amd64 and arm64 built twice (another path, an empty build cache) and compared, checked against `deploy/engine.lock`, then `govulncheck -mode=binary` on both | Go, Git, network access |
+| `E2E_ENGINE=awg make test-e2e` | the end-to-end test on an AmneziaWG node ([below](#e2e_engineawg)) | as `make test-e2e`, plus what `make test-awg` needs |
 | `make vet staticcheck golangci-lint vuln fmt-check tidy-check proto-check shellcheck` | static checks (CI runs them all) | Go, Docker for shellcheck |
 | `make proto-sync-check CORE_DIR=../routevpn-core` | the protocol copy equals the Core's | a Core checkout |
 | `make dist release-image TAG=vX.Y.Z` | the release-files image for a Core (`deploy/release-image.Dockerfile`), both platforms: exactly the release files and `VERSION`, each matching `SHA256SUMS` (CI builds and checks it; the release workflow also pushes it) | Docker |
@@ -19,6 +22,123 @@ sealed (`internal/sealing`). `install.sh` itself is only linted (`make shellchec
 need a server with systemd. Try changes to them on a throwaway Ubuntu or
 Debian VM with the command from [install.md](install.md#one-command-setup-from-the-core),
 and run it twice: the second run must change nothing.
+
+## AmneziaWG engine gate
+
+`make test-awg` (`test/awg/run.sh`) tests the direct AmneziaWG engine of
+Phase 1 (the Core's ADR-0048 §15.2) on the real, pinned amneziawg-go
+(`test/awg/pins.sh`: v3.1.20261116, commit 08fe3d33). Nothing touches the
+host's network: every engine runs in a container (`--cap-add NET_ADMIN
+--device /dev/net/tun`, its own network namespace), on UDP 41820, with
+interfaces `rvawg0`, `rvawg1` and `rvcli0`; the host's `wg*`/`awg*`
+interfaces, UDP 51820, `/etc/wireguard`, `/etc/amnezia` and the host's
+nftables and sysctls are never used.
+
+```sh
+make test-awg                                   # the gate, 10,000 peers in test 8
+AWG_GATE_SCALE=65536 AWG_TEST_RUN=TestGate/test8 make test-awg   # test 8 in full
+```
+
+What it does:
+1. `test/awg/engine-image.sh` builds the node image `routevpn-agent-awg-engine-test:<tag>-<arch>` on
+   `debian:13-slim`. The engine is built by `test/awg/build-engine.sh`
+   exactly as the release builds it: the tag is cloned and its commit
+   asserted, `go mod verify`, the pinned toolchain (`GOTOOLCHAIN=go1.27.5`),
+   `CGO_ENABLED=0 -trimpath -buildvcs=false`. It goes to
+   `/usr/local/libexec/routevpn/amneziawg-go`. The image has a node's users
+   (`routevpn-awg`; `routevpn-agent` in `routevpn-uapi`), nftables,
+   iproute2, perl-base and systemd's tools. The `deploy/` files (helper,
+   units, tmpfiles) are copied in at run time from the checkout.
+2. A server container runs `rvawg0` as `routevpn-awg@rvawg0.service`
+   would. `test/awg/supervise.sh` stands in for systemd, which does not
+   run as PID 1 there: `helper check` as root, `helper exec` as
+   `routevpn-awg` with only `CAP_NET_ADMIN`, `helper ifup`, and
+   `Restart=on-failure` after 2 s. Two client containers run an engine each
+   (A at 10.200.0.2, B at 10.200.0.3) and share their sockets with the
+   server container.
+3. When `deploy/routevpn-awg@.service` is in the tree it runs
+   `systemd-analyze verify` and `systemd-analyze security --offline` on the
+   units.
+4. It builds the gate (`go test -c -tags awg ./test/awg`, package
+   `awggate`, standard library only) and runs it as root in the server
+   container over raw UAPI. Results go to `.e2e-work/awg-gate-results.json`,
+   and every measurement is also logged as a `MEASURED` line.
+5. When `internal/engine/awg` is in the tree, it runs that package's
+   integration tests (`-tags awg`). They run as `routevpn-agent` against a
+   second engine `rvawg1` (`AWG_TEST_SOCKET`, `AWG_TEST_SOCKET_DIR`,
+   `AWG_TEST_ENGINE_UID`, `AWG_TEST_UAPI_GID`). It also adds the gate's
+   adapter variant (`-tags awg,awgadapter`): tests 2, 3, 4 and 8 go through
+   `awg.New` as well as through raw UAPI. Without the package both are
+   reported as SKIP.
+6. When the helper is in the tree it runs test 7 (`test/awg/baseline.sh`).
+7. It searches the logs of all containers for every private key and preshared key
+   the run used, in hex and in base64, whole or in part (any run of 16 or
+   more digits). After a failed set the engine logs the rest of the
+   payload from wherever its read-ahead stopped, so a key can appear cut
+   in the middle. The gate records every `public_key=` value it sends
+   (`AWG_GATE_SENT`). Each hex run on an "invalid UAPI operation" line of
+   the gate's own engines must be one of those values or the canary, or
+   the run fails as unexplained. The integration tests' engine (`int`)
+   uses keys the gate does not know: its fragments are listed, not
+   classified.
+
+| Test (§15.2) | What it checks |
+|---|---|
+| 10 (calibration) | how the engine counts bytes: `tx_bytes`/`rx_bytes` per data packet, per handshake, with junk packets (`jc`) and padding (`s1`..`s4`). The test records these numbers for the Core's usage accounting and asserts only that they are consistent |
+| 3 | an `Ensure` (raw, then the adapter) lets a new client handshake at once. The test records the time from the end of the call to the handshake |
+| 4 | after a `Remove` returns, the removed peer's traffic stops. The test records the last echo before the call returned |
+| 2 | 200 pps of sequence-numbered UDP through tunnel A while 10 peers, then 1,000 (batches of 256, and one 1,000-peer set) are added, updated (address moved) and removed. No packet is lost compared with a baseline window, and A's handshake is unchanged on both ends. Each phase stays under 110 s, before the 120 s rekey |
+| 9 | a 1,000-peer set with a bad entry at #500 (invalid `allowed_ip`, invalid key, unknown key): the errno, what `get` shows afterwards, and whether a retry converges. A device-level set that fails part-way: which lines took effect. `kill -9` of the engine during a 20,000-peer set: what the client sees, that the restarted engine is empty, and how long the restore takes |
+| 8 (smoke, full) | the engine filled to `AWG_GATE_SCALE` peers in total (default 10,000). The test records fill rate, RSS, CPU and the `get` size and time. A 1,000-peer change at that size loses nothing on A, and B handshakes during it. At 65,536 the engine refuses peer 65,537. The adapter variant runs only up to 30,000 peers: one /16 holds 65,533 peers, which is fewer than MaxPeers |
+| 7 (container part) | the baseline table is loaded. The socket is `0660 routevpn-awg:routevpn-uapi`, the Agent's user can use it and another user cannot. The private, CGNAT, link-local and special ranges and TCP 25 are dropped. A public destination is reached and source-NATed. A cannot reach B. Services of the node (22, 2053) cannot be reached from the tunnel. Injection from the uplink is dropped. N6: the engine does not start without the table and starts again once it is back |
+
+Variables: `AWG_GATE_SCALE` (default 10000), `AWG_GATE_BATCH` (peers per
+set, default 256), `AWG_TEST_RUN` (the `go test -run` pattern, default
+`TestGate`), `AWG_KEEP=1` (keep the containers, network and volumes),
+`ENGINE_BASE_IMAGE`, `ENGINE_IMAGE_ARCH`, and `AWG_GO_SRC` (build from a
+local clone; it must be clean and at the pinned commit).
+`ENGINE_BASE_IMAGE` is meant for a host that cannot reach the Debian
+archive. It names an image that already has nft, ip, setpriv, ps and perl.
+The image tag gets `-otherbase`, and `run.sh` prints the container's
+os-release and warns: such a result is not a Debian 13 result. The
+container shares the host's kernel, so `uname -r` is the host's. The
+systemd-only parts (boot order, `nftables.service`, the real
+`systemd-analyze security` score) need a VM: see the
+[Debian 13 test node](#debian-13-test-node).
+
+Engine facts the gate found, all on the pinned v3.1.20261116 (the Agent's
+`internal/engine/awg` and `deploy/` rely on them):
+- **A chmod or chown of the UAPI socket stops the engine.** It watches its
+  socket with inotify `IN_ATTRIB|IN_DELETE` and reads the event with a
+  zero-length buffer (`ipc/uapi_linux.go:80-111`). It then exits with
+  status 0, so `Restart=on-failure` does not restart it. The helper's
+  `exec` therefore binds the socket itself, 0660 `routevpn-awg:routevpn-uapi`,
+  and hands it over as `WG_UAPI_FD=3`. Nothing may change the socket's
+  attributes afterwards.
+- **`get` omits `listen_port` when IPv6 is off at boot (`ipv6.disable=1`).**
+  The engine still listens on UDP: `StdNetBind.Open` overwrites the port
+  with 0 when the udp6 socket fails (`conn/bind_std.go:159-173`).
+  `/proc/net/udp` shows the port.
+- **`/dev/net/tun` must be 0666** for the unprivileged engine ("Failed to
+  create TUN device: permission denied"). Debian has it so. Some Docker
+  hosts pass it as 0600, so the tests run `chmod` on it inside the
+  container.
+- **A set is applied line by line, with no rollback.** On the first bad
+  line the engine answers `errno=-22` (EINVAL), reads the rest of the
+  payload as further operations and closes the connection. The client sees
+  EOF or ECONNRESET, depending on how much it had already read. Peers before
+  the bad entry are in place; peers after it are not. A peer whose
+  `allowed_ip` was bad exists without addresses.
+- **On a failed set, the engine logs each remaining line raw at ERROR**
+  ("invalid UAPI operation: ..."). Any secret in the same payload after the
+  bad line (for example `header_protection_key=`) is logged. Secrets must
+  therefore travel alone, in small sets of their own.
+- **Device lines are split.** `private_key`, `listen_port`, `fwmark` and
+  `i1`..`i5` take effect at once. `jc`, `jmin`, `jmax`, `s1`..`s4` and
+  `h1`..`h4` are merged only at the end of a set, so a failed set drops them
+  (`device/uapi.go`).
+- **After `kill -9` the engine restarts empty:** no key, no port, no peers.
+  The Agent restores it.
 
 ## End-to-end test
 
@@ -101,10 +221,67 @@ host (at the same path). A run that is killed before it can clean up leaves
 the two directories there; remove them as root, or with
 `docker run --rm -u 0 -v "$PWD/.e2e-work:/w" --entrypoint sh curlimages/curl:8.17.0 -c 'rm -rf /w/run.*'`.
 
+### E2E_ENGINE=awg
+
+```sh
+CORE_DIR=../routevpn-core E2E_ENGINE=awg make test-e2e
+```
+
+The same Core stack, with the node switched to the direct AmneziaWG engine
+(`main_awg` in `run.py`).
+
+The node container comes from `test/awg/engine-image.sh` with `deploy/`'s
+helper and tmpfiles copied in. It has the uplink `UPLINK4` on the far
+network `11.251.<third octet of E2E_NET>.0/24`. That range is public
+because the baseline drops private destinations; the network is internal
+in Docker. The engine `rvawg0` uses UDP 41820 in the container,
+`IPV4_SUBNET=10.200.70.0/24` and no IPv6. The test's `rv-supervise` stands
+in for systemd.
+
+The Agent runs in the node's network namespace from this checkout's binary
+(`AGENT_BIN`), with `ENGINE_BACKEND=awg` and `AWG_ENGINES=default=rvawg0`.
+It runs as `routevpn-agent` in `routevpn-uapi`, with no capability and with
+the configuration and the sockets mounted read-only. The configuration,
+the state and the sockets are shared volumes (`<prefix>-etc`, `-state`,
+`-sock`), laid out as `install.sh --engine awg` lays them out.
+
+The test reads the engine through UAPI with a small perl client (perl-base
+is in the image). It checks:
+1. check, enrolment and a refused second enrolment;
+2. the node becomes healthy and the Core holds the engine as reported;
+3. the engine runs the Core's generated key and settings (`in_sync`);
+4. a device's peer is in the engine exactly when the Core says `active`;
+5. the official client on the configuration as issued: address, DNS, a
+   handshake, a 2 MiB download, the session and usage in the Core;
+6. a second device with a Core-held key connects and is revoked while the
+   first device's session stays the same: the handshake is unchanged on
+   both ends and the counters are not reset (3x-ui resets every session
+   instead);
+7. a peer removed by hand is reported as drift and restored;
+8. `kill -9` of the engine: the Agent restores key, settings and peer, and
+   the Core runs an `engine_restarted` reconciliation;
+9. an Agent restart leaves the engine process and its peers alone;
+10. revocation removes the peer and the tunnel stops;
+11. a settings change reaches the engine (same key, new parameters): the old
+    configuration stops, the customer is e-mailed, the new one moves 2 MiB;
+12. no token or private key (base64 or hex) appears in the Agent's or the
+    engine's logs, and the Agent logged no ERROR.
+
+The engine starts without settings, so this mode always saves the test's
+settings first and expects `generated`. The Core adopting an awg node's own
+key is not covered.
+
+**This mode passes only after integration.** The engine must be built into
+the Agent, with `internal/engine/awg` wired in
+`cmd/routevpn-agent/awg.go`. Until then the Agent refuses
+`ENGINE_BACKEND=awg` at start, and the test fails at "the node to become
+healthy".
+
 **The official client** (`test/awg/image.sh`) is built from the upstream
-sources at pinned commits: amneziawg-go v3.1.20261116 and amneziawg-tools
-v3.1.20260812 (`awg`, `awg-quick`), the pair upstream's own amneziawg-go
-image builds. `AWG_IMAGE=` uses an image built before. Two things in its
+sources at pinned commits (`test/awg/pins.sh`): amneziawg-go v3.1.20261116
+(built by `test/awg/build-engine.sh`, the same binary as the node's engine)
+and amneziawg-tools v3.1.20260812 (`awg`, `awg-quick`), the pair upstream's
+own amneziawg-go image builds. `AWG_IMAGE=` uses an image built before. Two things in its
 container differ from a desktop:
 - `resolvconf` is a stand-in that records the DNS servers `awg-quick`
   hands it (a container has no resolver to configure); the test checks
@@ -117,10 +294,94 @@ container differ from a desktop:
 The official Amnezia apps (Android, iOS, Windows, macOS) are not tested
 here.
 
+## Debian 13 test node
+
+Some things a container cannot show: systemd as PID 1, the boot order,
+Debian's `nftables.service`, the unit's real sandbox and a node's kernel.
+Check them before a release on a **throwaway Debian 13 VM**, never on a
+production node or on a host that runs WireGuard. Install it as
+[install.md](install.md) describes (`install.sh --engine awg`), from the
+release or from `make dist`. Record each result in the release's test
+notes, with the date.
+
+1. **The system.** `uname -r`, `. /etc/os-release && echo "$PRETTY_NAME"`,
+   `systemctl --version | head -1`, `nft --version`, and
+   `cat /usr/local/libexec/routevpn/amneziawg-go.version`. Also run
+   `sha256sum /usr/local/libexec/routevpn/amneziawg-go`; it must equal
+   `deploy/engine.lock`.
+2. **The units.** Run
+   `systemd-analyze verify /etc/systemd/system/routevpn-awg@.service /etc/systemd/system/routevpn-netbase.service`;
+   it must print nothing about the routevpn units. Then run
+   `systemd-analyze security routevpn-awg@rvawg0.service` and record the
+   "Overall exposure level". In a container (systemd 255, `--offline`,
+   Ubuntu 24.04 userland) it was 1.8 OK; Debian 13's systemd may score it
+   differently.
+3. **Test 8 in full.** On the VM, with Docker, run
+   `AWG_GATE_SCALE=65536 AWG_TEST_RUN=TestGate/test8 make test-awg` from a
+   checkout. Record the fill time, RSS at 65,536 peers, CPU, the 1,000-peer
+   change (no loss on A, B's handshake) and the refusal of peer 65,537.
+   Record the VM's CPU count and memory with it. The node's own engine is
+   not used.
+4. **Test 7 on the node.** Use two client devices on the node's
+   configuration (the official client):
+   - `nft list table inet routevpn_awg` is loaded and
+     `routevpn-awg-helper netbase check` passes.
+   - `stat -c '%U:%G %a' /run/amneziawg/rvawg0.sock` is
+     `routevpn-awg:routevpn-uapi 660`, and `ps -o user= -C amneziawg-go`
+     is `routevpn-awg`.
+   - From a client: 10.0.0.1, 172.16.0.1, 192.168.1.1, 100.64.0.1 and
+     169.254.169.254 are unreachable, and TCP 25 to any host fails. A
+     public site works, and it sees the node's public address.
+   - The client cannot reach the other client's tunnel address.
+   - `ssh` and the panel port to the node's tunnel address (10.200.x.1)
+     and to its public address, through the tunnel, fail. Directly they
+     work.
+   - From another host on the uplink, a packet to a tunnel address is
+     dropped: there is no route, and `pre_raw` drops it.
+   - `journalctl -u 'routevpn-awg@*' -u routevpn-netbase -u routevpn-agent`
+     holds no private key. Search for the device's and the server's keys,
+     in base64 and in hex.
+5. **The boot order.** `systemctl reboot`. Afterwards,
+   `journalctl -b -o short-monotonic -u nftables -u routevpn-netbase -u 'routevpn-awg@*' -u routevpn-agent`
+   must show `nftables`, then `routevpn-netbase` (the table), then the
+   engine (`helper check`, `exec`, `ifup`). The interface must not exist
+   before the table: compare the time of `netbase up` with the engine's
+   start, and run `systemd-analyze critical-chain routevpn-awg@rvawg0.service`.
+   The Agent then restores the peers, and the client handshakes again
+   without any change on its side.
+6. **`systemctl reload nftables`.** Debian's `/etc/nftables.conf` begins
+   with `flush ruleset`, and `routevpn-netbase` reloads the table at once
+   (`ReloadPropagatedFrom`). Afterwards the table is back
+   (`nft list table inet routevpn_awg`, `netbase check`), the engine's PID
+   is unchanged (`systemctl show -p MainPID routevpn-awg@rvawg0`), and
+   the clients' sessions continue. Note any traffic lost in the short gap,
+   and the gap itself.
+7. **`systemctl restart nftables`.** `PartOf` restarts `routevpn-netbase`,
+   and through `Requires=` every engine restarts. Check that the engine's
+   PID changed, the table is back, the Agent restored every peer (Core:
+   `in_sync`, `engine_restarted`), and the clients reconnect. Then run
+   `systemctl stop nftables`: the engines stop with the baseline and no
+   `rvawg*` interface remains (N6). `systemctl start nftables` must then
+   bring the table back. The engines come back only by
+   `systemctl start routevpn-awg@rvawg0`, or at the next boot.
+8. **Test 10 (calibration).** The gate records test 10's numbers in
+   `.e2e-work/awg-gate-results.json` (`test10 ...`): bytes counted per
+   data packet, per handshake, and with junk and padding. Run it on the VM
+   (`AWG_TEST_RUN=TestGate/test10 make test-awg`). Copy the numbers into
+   the Core's ADR-0048 calibration table, with the engine's version, the
+   parameters used (jc=4, jmin=40, jmax=70, s1=20, s2=30, and s4=32 for the
+   padding variant) and `uname -r`.
+
 ## CI
 
 `.github/workflows/ci.yml` runs the static checks, the unit tests, govulncheck
-and `make test-xui` on every pull request and push to `main`. Like
+and `make test-xui` on every pull request and push to `main`. The lint job
+also runs `deploy/check-engine-lock.sh` and `systemd-analyze verify` on all
+three units (filtering the line that the helper is "not executable", since
+it is not installed on the runner). The vuln job runs
+`make engine-repro vuln-engine`. The job "AmneziaWG engine (pinned)" runs
+`make engine-repro` and `make test-awg` (the engine image on `debian:13-slim`), and prints
+the measurements. Like
 routevpn-core, the jobs run on GitHub-hosted runners by default
 (`runs-on: ${{ fromJSON(vars.RUNS_ON || '["ubuntu-latest"]') }}`, since
 2026-12-13); set the repository variable `RUNS_ON` (a JSON array) to use other
@@ -141,7 +402,11 @@ skipped with a warning without it.
 `.github/workflows/e2e.yml` runs `make test-e2e` against the Core on every
 pull request and push to `main`: it takes routevpn-core's files, builds and
 starts its Compose stack with throwaway secrets and its own host ports, and
-runs the test. It installs Python and `cryptography` for the test's driver
+runs the test, once for each engine (matrix `engine: [xui, awg]`: the checks
+"End-to-end with the Core (xui)" and "(awg)", one after the other, with
+their own `E2E_PREFIX`, `E2E_NET` and Compose project; required checks in
+branch protection must name them). The awg leg passes only after
+integration ([above](#e2e_engineawg)). It installs Python and `cryptography` for the test's driver
 (`actions/setup-python`, pip), and everything runs as the runner's ordinary
 user: the test needs no root and no `sudo` ([above](#end-to-end-test)). Runs
 are serialised (`concurrency: agent-e2e`).
@@ -149,8 +414,14 @@ routevpn-core's `agent-e2e.yml` runs the same test from the Core's side,
 against this repository.
 
 `.github/workflows/release.yml` runs on a `vX.Y.Z` tag on `main`. It tests,
-builds the binaries, builds the linux/amd64 and linux/arm64 images from
-them, scans the images with Trivy (fixable HIGH/CRITICAL fail the release),
+builds the binaries and amneziawg-go (`make dist`). It then builds the
+engine a second time and compares it (`make engine-repro`, then
+`sha256sum -c SHA256SUMS`), checks `deploy/engine.lock`, and runs
+`make vuln-engine`. The release files (`make print-release-files`: the
+Agent and the engine for both architectures, `install.sh`, the Agent's
+unit and the four AmneziaWG files from `deploy/`) must equal the
+`SHA256SUMS` list and the attestation's subjects. It then builds the linux/amd64 and linux/arm64 images from
+the binaries, scans the images with Trivy (fixable HIGH/CRITICAL fail the release),
 pushes `ghcr.io/rtlbd/routevpn-agent:vX.Y.Z` (one tag for both
 architectures) and publishes the GitHub release. If a release for the tag
 already exists (one published by hand in GitHub's UI, which also creates

@@ -59,6 +59,13 @@ type Config struct {
 	// at once.
 	BatchWindow time.Duration
 	XUITimeout  time.Duration
+
+	// EngineBackend is BackendAWG with the direct AmneziaWG engine
+	// (docs/architecture.md#amneziawg-engine), empty with 3x-ui (the
+	// default, also for ENGINE_BACKEND=xui).
+	EngineBackend string
+	// AWG is the direct engine's configuration; zero with BackendXUI.
+	AWG AWGConfig
 }
 
 var serverNamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.:-]{0,251}[A-Za-z0-9])?$`)
@@ -71,6 +78,8 @@ var keys = map[string]bool{
 	"XUI_URL": true, "XUI_TOKEN_FILE": true, "XUI_SERVER_NAME": true, "XUI_CA_FILE": true, "ENGINES": true,
 	"STATE_DIR": true, "LOG_LEVEL": true,
 	"HANDSHAKE_INTERVAL": true, "USAGE_INTERVAL": true, "DRIFT_INTERVAL": true, "XUI_TIMEOUT": true, "BATCH_WINDOW": true,
+	"ENGINE_BACKEND": true, "AWG_ENGINES": true, "AWG_CONF_DIR": true, "AWG_SOCKET_DIR": true, "AWG_ENGINE_USER": true,
+	"AWG_UAPI_GROUP": true, "AWG_BATCH_SIZE": true, "AWG_UAPI_TIMEOUT": true,
 }
 
 // Load reads and validates the file at path.
@@ -93,7 +102,10 @@ func Load(path string) (*Config, error) {
 // Parse reads KEY=value lines. Blank lines and lines starting with # are
 // ignored; values may be wrapped in double quotes. Unknown or repeated keys
 // are errors, so a typo never silently falls back to a default.
-func Parse(text string) (map[string]string, error) {
+func Parse(text string) (map[string]string, error) { return parseKeys(text, keys) }
+
+// parseKeys is Parse with the allowed key set.
+func parseKeys(text string, keys map[string]bool) (map[string]string, error) {
 	out := map[string]string{}
 	sc := bufio.NewScanner(strings.NewReader(text))
 	n := 0
@@ -143,6 +155,17 @@ func FromValues(v map[string]string) (*Config, error) {
 		}
 		return d
 	}
+	backend := get("ENGINE_BACKEND", BackendXUI)
+	awg := backend == BackendAWG
+	if backend != BackendXUI && !awg {
+		errs = append(errs, errors.New("ENGINE_BACKEND: must be xui or awg"))
+	}
+	// With the direct engine peer commands cost no session reset, so they
+	// are applied at once unless BATCH_WINDOW says otherwise.
+	batchDefault := time.Second
+	if awg {
+		batchDefault = 0
+	}
 	c := &Config{
 		CoreAddr:          get("CORE_ADDR", ""),
 		CoreServerName:    get("CORE_SERVER_NAME", ""),
@@ -157,7 +180,7 @@ func FromValues(v map[string]string) (*Config, error) {
 		UsageInterval:     dur("USAGE_INTERVAL", 60*time.Second, 10*time.Second, time.Hour),
 		DriftInterval:     dur("DRIFT_INTERVAL", 5*time.Minute, 30*time.Second, 24*time.Hour),
 		// The Core waits 20 s for a command's result.
-		BatchWindow: dur("BATCH_WINDOW", time.Second, 0, 5*time.Second),
+		BatchWindow: dur("BATCH_WINDOW", batchDefault, 0, 5*time.Second),
 		XUITimeout:  dur("XUI_TIMEOUT", 10*time.Second, time.Second, 2*time.Minute),
 	}
 
@@ -181,19 +204,41 @@ func FromValues(v map[string]string) (*Config, error) {
 		}
 	}
 
-	if c.XUIURL == "" {
-		errs = append(errs, errors.New("XUI_URL: required (the 3x-ui panel URL including its base path, on 127.0.0.1)"))
-	} else if err := CheckPanelURL(c.XUIURL); err != nil {
-		errs = append(errs, fmt.Errorf("XUI_URL: %w", err))
+	if awg {
+		c.EngineBackend = BackendAWG
+		// None of the 3x-ui keys means anything to the direct engine: a
+		// mixed file is a mistake, never silently half-applied.
+		for _, k := range sortedKeys(v) {
+			if strings.HasPrefix(k, "XUI_") || k == "ENGINES" {
+				errs = append(errs, fmt.Errorf("%s: not used with ENGINE_BACKEND=awg; remove it", k))
+			}
+		}
+		c.XUITokenFile = ""
+		c.AWG, errs = awgFromValues(get, errs)
+		c.AWG.UAPITimeout = dur("AWG_UAPI_TIMEOUT", 30*time.Second, time.Second, 2*time.Minute)
+	} else {
+		for _, k := range sortedKeys(v) {
+			if strings.HasPrefix(k, "AWG_") {
+				errs = append(errs, fmt.Errorf("%s: only with ENGINE_BACKEND=awg", k))
+			}
+		}
+		if c.XUIURL == "" {
+			errs = append(errs, errors.New("XUI_URL: required (the 3x-ui panel URL including its base path, on 127.0.0.1)"))
+		} else if err := CheckPanelURL(c.XUIURL); err != nil {
+			errs = append(errs, fmt.Errorf("XUI_URL: %w", err))
+		}
 	}
 
+	if awg {
+		c.XUIServerName, c.XUICAFile = "", ""
+	}
 	if c.XUIServerName != "" && !serverNamePattern.MatchString(c.XUIServerName) {
 		errs = append(errs, errors.New("XUI_SERVER_NAME: must be a host name or an IP address"))
 	}
 	if c.XUICAFile != "" && !strings.HasPrefix(c.XUIURL, "https://") {
 		errs = append(errs, errors.New("XUI_CA_FILE: only for an https:// XUI_URL"))
 	}
-	if s := get("ENGINES", ""); s != "" {
+	if s := get("ENGINES", ""); s != "" && !awg {
 		m, err := ParseEngines(s)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("ENGINES: %w", err))

@@ -57,7 +57,29 @@
 #                         whichever is active (cloud firewalls are not touched)
 #   --reconfigure         rewrite agent.conf even if it exists
 #   --uninstall           stop and remove the service and the binary (keeps
-#                         /etc/routevpn-agent and /var/lib/routevpn-agent)
+#                         /etc/routevpn-agent and /var/lib/routevpn-agent);
+#                         on an AmneziaWG node also the engines, their units,
+#                         the nftables table inet routevpn_awg and
+#                         /etc/routevpn-agent/awg, and restores the forwarding
+#                         settings it changed (keeps the users)
+#
+# The direct AmneziaWG engine (Phase 1; Debian 13 only; docs/install.md
+# "AmneziaWG nodes"), without 3x-ui:
+#
+#   sudo ./install.sh --engine awg --core HOST:PORT --ca-file core-ca.pem \
+#      --awg rvawg0:51821:10.200.0.0/24 [--uplink eth0]
+#
+#   --engine xui|awg      xui (the default): the 3x-ui node described above,
+#                         unchanged. awg: amneziawg-go in its own hardened
+#                         unit per interface; no 3x-ui option is accepted
+#   --awg IFACE:PORT:CIDR an engine interface rvawgN, its UDP port and IPv4
+#                         subnet (repeatable); --engines then maps engine IDs
+#                         to interfaces (default=IFACE when there is one)
+#   --uplink IFACE        the interface to the Internet (default: the one of
+#                         the IPv4 default route)
+#   --allow-host-firewall install although Docker, ufw, firewalld or a
+#                         FORWARD policy of drop is active (their rules are
+#                         never changed; they must let the engines through)
 set -eu
 
 BIN=/usr/local/bin/routevpn-agent
@@ -74,12 +96,34 @@ XUI_SHA256_arm64=0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c
 XUI_DIR=/usr/local/x-ui
 XUI_UNIT=/etc/systemd/system/x-ui.service
 XUI_CREDENTIALS=/root/routevpn-xui-credentials
+# --engine awg (docs/install.md, docs/security.md).
+AWG_LIBEXEC=/usr/local/libexec/routevpn
+AWG_BIN=$AWG_LIBEXEC/amneziawg-go
+AWG_HELPER=$AWG_LIBEXEC/routevpn-awg-helper
+AWG_UNIT=/etc/systemd/system/routevpn-awg@.service
+NETBASE_UNIT=/etc/systemd/system/routevpn-netbase.service
+AWG_TMPFILES=/usr/lib/tmpfiles.d/routevpn-awg.conf
+AWG_MODULES=/etc/modules-load.d/routevpn-awg.conf
+AWG_ETC=$ETC/awg
+AWG_RUN=/run/routevpn-awg
+AWG_SOCK_DIR=/run/amneziawg
+AWG_PREV=$STATE/awg-sysctl.prev
+AWG_USER=routevpn-awg
+UAPI_GROUP=routevpn-uapi
+# The amneziawg-go build --engine awg installs, pinned by sha256 (S2). These
+# lines are deploy/engine.lock's, verbatim (deploy/check-engine-lock.sh).
+AWG_ENGINE_TAG=v3.1.20261116
+AWG_ENGINE_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
+AWG_ENGINE_GO=go1.27.5
+AWG_ENGINE_SHA256_amd64=29039421f66facb5acad936d20baedd3c6ab7de2a924f12be0e82ae6fcd5dfc5
+AWG_ENGINE_SHA256_arm64=5b6e3de976dcd95e54eabe26d4808873d6b8bf885a0629cdf809e626364a0dc8
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
 core='' ca_file='' server_name='' token_file='' engines='' panel_url='' panel_name='' panel_ca='' reconfigure=0 uninstall=0 secure=0
 install_xui=0 inbound='' open_firewall=0
+engine_kind=xui awg_specs='' uplink='' allow_fw=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --core) core=${2:?}; shift 2 ;;
@@ -96,11 +140,28 @@ while [ $# -gt 0 ]; do
     --inbound) inbound=${2:?}; shift 2 ;;
     --open-firewall) open_firewall=1; shift ;;
     --uninstall) uninstall=1; shift ;;
+    --engine) engine_kind=${2:?}; shift 2 ;;
+    --awg) awg_specs="$awg_specs ${2:?}"; shift 2 ;;
+    --uplink) uplink=${2:?}; shift 2 ;;
+    --allow-host-firewall) allow_fw=1; shift ;;
     --token|--token=*) die "the enrolment token is never taken on the command line; use --token-file or answer the prompt" ;;
     -h|--help) sed -n '2,/^set -eu$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
 done
+
+# --engine: the 3x-ui options and the AmneziaWG ones do not mix.
+case "$engine_kind" in
+  xui)
+    [ -z "$awg_specs$uplink" ] && [ "$allow_fw" -eq 0 ] ||
+      die "--awg, --uplink and --allow-host-firewall need --engine awg"
+    ;;
+  awg)
+    [ "$install_xui$secure$open_firewall" = 000 ] && [ -z "$inbound$panel_url$panel_name$panel_ca" ] ||
+      die "--engine awg takes no 3x-ui option (--install-xui, --secure-panel, --inbound, --open-firewall, --panel-*)"
+    ;;
+  *) die "--engine must be xui or awg" ;;
+esac
 
 # --inbound PORT:CIDR. routevpn-agent create-inbound checks the subnet
 # against the Core's rules; this only splits it, before anything changes.
@@ -122,20 +183,570 @@ as_agent() { runuser -u "$USER_NAME" -- "$@"; }
 
 # Cleanup on every exit: the terminal echo, the work directories, temporary
 # files, and a new binary that was never put in place.
-work='' new="$BIN.new" staging='' conf_tmp='' cred_tmp=''
+work='' new="$BIN.new" staging='' conf_tmp='' cred_tmp='' awg_tmp=''
 cleanup() {
   stty echo 2>/dev/null || true
   [ -n "$work" ] && rm -rf "$work"
   [ -n "$staging" ] && rm -rf "$staging"
   [ -n "$conf_tmp" ] && rm -f "$conf_tmp"
   [ -n "$cred_tmp" ] && rm -f "$cred_tmp"
+  [ -n "$awg_tmp" ] && rm -f "$awg_tmp"
   rm -f "$new"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# ---------------------------------------------------------------------------
+# --engine awg: amneziawg-go engines without 3x-ui (docs/install.md,
+# docs/security.md). Nothing below runs for --engine xui, apart from
+# awg_uninstall, which does nothing on a node without AmneziaWG files.
+
+# AWK_NET4 checks IPv4 prefixes. Input lines: "C IFACE CIDR" (a candidate
+# engine subnet: network address, /16 to /29, inside the Phase 1 fleet
+# range 10.200.0.0/16, as the Agent requires) and "H WHAT PREFIX" (a host
+# address or route, any form). Prints one line per problem; exits non-zero
+# if there is one.
+# shellcheck disable=SC2016 # an awk program
+AWK_NET4='
+function ip4(s,   a, n, i, x) {
+  n = split(s, a, ".")
+  if (n != 4) return -1
+  x = 0
+  for (i = 1; i <= 4; i++) {
+    if (a[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || a[i] + 0 > 255) return -1
+    x = x * 256 + a[i]
+  }
+  return x
+}
+function inside(net, len, base, blen) {
+  return len >= blen && int(net / 2 ^ (32 - blen)) == int(ip4(base) / 2 ^ (32 - blen))
+}
+function over(n1, l1, n2, l2,   m) {
+  m = l1 < l2 ? l1 : l2
+  return int(n1 / 2 ^ (32 - m)) == int(n2 / 2 ^ (32 - m))
+}
+$1 == "C" {
+  p = index($3, "/"); net = ip4(substr($3, 1, p - 1)); len = substr($3, p + 1)
+  if (p == 0 || net < 0 || len !~ /^[1-9][0-9]$/ || len + 0 < 16 || len + 0 > 29) {
+    print $2 ": " $3 " must be an IPv4 network from /16 to /29"; bad = 1; next
+  }
+  len += 0
+  if (net % 2 ^ (32 - len)) { print $2 ": " $3 " has host bits set (give the network address)"; bad = 1; next }
+  if (!inside(net, len, "10.200.0.0", 16)) { print $2 ": " $3 " must lie inside the fleet range 10.200.0.0/16"; bad = 1; next }
+  for (j = 1; j <= nc; j++)
+    if (over(CN[j], CL[j], net, len)) { print $2 ": " $3 " overlaps " CI[j] " (" CS[j] ")"; bad = 1 }
+  nc++; CN[nc] = net; CL[nc] = len; CI[nc] = $2; CS[nc] = $3
+  next
+}
+$1 == "H" {
+  s = $3; p = index(s, "/")
+  if (p) { net = ip4(substr(s, 1, p - 1)); len = substr(s, p + 1) + 0 } else { net = ip4(s); len = 32 }
+  if (net < 0 || len < 1 || len > 32) next
+  net = int(net / 2 ^ (32 - len)) * 2 ^ (32 - len)
+  for (j = 1; j <= nc; j++)
+    if (over(CN[j], CL[j], net, len)) { print CI[j] ": " CS[j] " overlaps " $3 " (" $2 ") on this host"; bad = 1 }
+}
+END { exit bad }
+'
+
+# PREV_LINE: the only lines of $AWG_PREV that are ever acted on (S6).
+PREV_LINE='^(net/ipv4/ip_forward=[01]|net/ipv6/conf/all/forwarding=[01]|net/ipv6/conf/[A-Za-z0-9_.-]+/accept_ra=[0-2])$'
+
+# sum_ok FILE: exactly one text-mode SHA256SUMS line for FILE, and its hash
+# matches the copy in $work (as for the Agent's files above).
+sum_ok() {
+  want=$(awk -v f="$1" '$2 == f && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 { n++; h = $1 } END { if (n == 1) print h }' "$work/SHA256SUMS")
+  [ -n "$want" ] || die "SHA256SUMS has no single entry for $1: download the release again"
+  got=$(sha256sum "$work/$1" | awk '{ print $1 }')
+  [ "$got" = "$want" ] || die "checksum mismatch for $1: download the release again"
+}
+
+# awg_files: the AmneziaWG files of the release, copied next to the Agent's
+# and checked like them (SHA256SUMS); the engine also against the sha256
+# pinned above (S2).
+awg_files() {
+  for f in "amneziawg-go-linux-$arch" routevpn-awg@.service routevpn-netbase.service routevpn-awg-helper.sh routevpn-awg.tmpfiles.conf; do
+    [ -f "$here/$f" ] || die "missing $here/$f: --engine awg needs a release with the AmneziaWG files"
+    cp "$here/$f" "$work/"
+    sum_ok "$f"
+  done
+  case "$arch" in
+    amd64) pin=$AWG_ENGINE_SHA256_amd64 ;;
+    arm64) pin=$AWG_ENGINE_SHA256_arm64 ;;
+  esac
+  case "$pin" in *[!0-9a-f]* | '') die "this install.sh pins no amneziawg-go sha256 for $arch" ;; esac
+  [ "${#pin}" -eq 64 ] || die "this install.sh pins no amneziawg-go sha256 for $arch"
+  got=$(sha256sum "$work/amneziawg-go-linux-$arch" | awk '{ print $1 }')
+  [ "$got" = "$pin" ] || die "amneziawg-go-linux-$arch is not the pinned $AWG_ENGINE_TAG build (sha256 $got): not installing it"
+  say "Verified amneziawg-go $AWG_ENGINE_TAG ($AWG_ENGINE_COMMIT, built with $AWG_ENGINE_GO)"
+}
+
+# udp_bound PORT: does any UDP socket use PORT (IPv4 or IPv6)?
+udp_bound() {
+  cat /proc/net/udp /proc/net/udp6 2>/dev/null |
+    awk -v p="$(printf ':%04X$' "$1")" '$2 ~ p { f = 1 } END { exit !f }'
+}
+
+# conf_value FILE KEY prints KEY's value in a KEY=value file, if any.
+conf_value() {
+  if [ -f "$1" ]; then sed -n "s/^$2=//p" "$1" | head -n 1; fi
+}
+
+# forward_drop: does a forward chain with policy drop exist (nftables,
+# iptables-nft, or legacy iptables if its tables are loaded)? Read only.
+forward_drop() {
+  nft list chains 2>/dev/null | grep -Eq 'hook forward .*policy drop' && return 0
+  if [ -s /proc/net/ip_tables_names ] && command -v iptables-legacy >/dev/null 2>&1; then
+    iptables-legacy -S FORWARD 2>/dev/null | grep -qx -- '-P FORWARD DROP' && return 0
+  fi
+  if [ -s /proc/net/ip6_tables_names ] && command -v ip6tables-legacy >/dev/null 2>&1; then
+    ip6tables-legacy -S FORWARD 2>/dev/null | grep -qx -- '-P FORWARD DROP' && return 0
+  fi
+  return 1
+}
+
+# awg_preflight checks everything before anything is changed: the system,
+# the --awg engines, their ports and subnets, the uplink and other
+# firewalls (owner decision 6). Sets awg_ifaces (all engines after this
+# run), awg_uplink and awg_engines (AWG_ENGINES for agent.conf).
+awg_preflight() {
+  os_id=$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  os_ver=$(sed -n 's/^VERSION_ID=//p' /etc/os-release 2>/dev/null | tr -d '"')
+  [ "$os_id $os_ver" = "debian 13" ] || die "--engine awg supports Debian 13 only (this is ${os_id:-unknown} ${os_ver:-})"
+  for t in nft ip perl systemd-tmpfiles modprobe stat cmp sha256sum getent groupadd useradd usermod; do
+    command -v "$t" >/dev/null 2>&1 || die "--engine awg needs $t (apt-get install nftables iproute2 kmod)"
+  done
+  perl -MSocket -MPOSIX -e 1 2>/dev/null || die "perl cannot load Socket and POSIX (perl-base is broken)"
+
+  # The engines: the ones configured already, plus --awg.
+  set --
+  for f in "$AWG_ETC"/rvawg*.conf; do
+    if [ -f "$f" ]; then set -- "$@" "$f"; fi
+  done
+  [ $# -gt 0 ] || [ -n "$awg_specs" ] || die "pass --awg IFACE:PORT:CIDR (for example --awg rvawg0:51821:10.200.0.0/24)"
+  checks='' awg_ifaces='' ports=''
+  for spec in $awg_specs; do
+    case "$spec" in
+      rvawg[0-9]:*:*/* | rvawg[0-9][0-9]:*:*/*) ;;
+      *) die "--awg expects IFACE:PORT:CIDR with IFACE rvawg0 to rvawg99, e.g. rvawg0:51821:10.200.0.0/24" ;;
+    esac
+    i=${spec%%:*} rest=${spec#*:}
+    p=${rest%%:*} c=${rest#*:}
+    case "$p" in ''|0*|*[!0-9]*|??????*) die "--awg $i: the port must be a number from 1 to 65535" ;; esac
+    [ "$p" -le 65535 ] || die "--awg $i: the port must be a number from 1 to 65535"
+    # 51820 is WireGuard's and 3x-ui's usual port; it is never taken.
+    [ "$p" -ne 51820 ] || die "--awg $i: UDP port 51820 is reserved (WireGuard and 3x-ui use it); choose another"
+    case " $awg_ifaces " in *" $i "*) die "--awg $i is given twice" ;; esac
+    case " $ports " in *" $p "*) die "--awg: UDP port $p is given twice" ;; esac
+    f=$AWG_ETC/$i.conf
+    if [ -f "$f" ] && { [ "$(conf_value "$f" LISTEN_PORT)" != "$p" ] || [ "$(conf_value "$f" IPV4_SUBNET)" != "$c" ]; }; then
+      [ "$reconfigure" -eq 1 ] || die "$f exists with another port or subnet: add --reconfigure to change it (restarts that engine)"
+    fi
+    # The port must be free, unless this engine already holds it.
+    if ! { [ "$(conf_value "$f" LISTEN_PORT)" = "$p" ] && systemctl is-active --quiet "routevpn-awg@$i.service"; }; then
+      ! udp_bound "$p" || die "--awg $i: UDP port $p is in use on this host (another VPN, a 3x-ui inbound?)"
+    fi
+    awg_ifaces="$awg_ifaces $i" ports="$ports $p"
+    checks="${checks}C $i $c
+"
+  done
+  for f in "$@"; do
+    i=${f##*/}; i=${i%.conf}
+    case " $awg_ifaces " in *" $i "*) continue ;; esac
+    p=$(conf_value "$f" LISTEN_PORT) c=$(conf_value "$f" IPV4_SUBNET)
+    case " $ports " in *" $p "*) die "UDP port $p of --awg is used by $f" ;; esac
+    awg_ifaces="$awg_ifaces $i" ports="$ports $p"
+    checks="${checks}C $i $c
+"
+  done
+  # Subnets: well formed, apart, and clear of every address and route of
+  # this host (wg0 and Docker included), except the engines' own.
+  host=$(
+    ip -o -4 address show 2>/dev/null | awk '$2 !~ /^rvawg/ { print "H " $2 " " $4 }'
+    ip -4 route show table all 2>/dev/null | awk '
+      { d = $1; if (d ~ /^(unicast|local|broadcast|multicast|unreachable|blackhole|prohibit|throw|anycast|nat)$/) d = $2
+        dev = "-"
+        for (i = 1; i < NF; i++) if ($i == "dev") { if ($(i + 1) ~ /^rvawg/) next; dev = $(i + 1) }
+        if (d != "default") print "H route-dev-" dev " " d }'
+  )
+  printf '%s%s\n' "$checks" "$host" | awk "$AWK_NET4" >&2 || die "fix the subnets above (nothing was changed)"
+
+  # The uplink.
+  if [ -n "$uplink" ]; then
+    case "$uplink" in rvawg* | lo | *[!A-Za-z0-9_.-]*) die "--uplink $uplink is not a usable interface name" ;; esac
+    [ -d "/sys/class/net/$uplink" ] || die "--uplink: no interface $uplink"
+    awg_uplink=$uplink
+  elif [ -f "$AWG_ETC/netbase.conf" ]; then
+    awg_uplink=$(conf_value "$AWG_ETC/netbase.conf" UPLINK4)
+  else
+    awg_uplink=$(ip -4 route show default 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u)
+    case "$awg_uplink" in
+      '' | *[!A-Za-z0-9_.-]*) die "cannot tell the uplink from the IPv4 default route: pass --uplink IFACE" ;;
+    esac
+  fi
+  if [ -f "$AWG_ETC/netbase.conf" ] && [ "$(conf_value "$AWG_ETC/netbase.conf" UPLINK4)" != "$awg_uplink" ] && [ "$reconfigure" -eq 0 ]; then
+    die "$AWG_ETC/netbase.conf names another uplink: add --reconfigure to change it"
+  fi
+
+  # Other firewalls (owner decision 6): their verdicts apply to the
+  # engines' traffic too, and this installer never edits them.
+  fw=''
+  if [ -S /run/docker.sock ] || systemctl is-active --quiet docker.service 2>/dev/null; then fw="$fw Docker"; fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then fw="$fw ufw"; fi
+  if systemctl is-active --quiet firewalld.service 2>/dev/null; then fw="$fw firewalld"; fi
+  if forward_drop; then fw="$fw a-FORWARD-policy-of-drop"; fi
+  if [ -n "$fw" ]; then
+    [ "$allow_fw" -eq 1 ] ||
+      die "found:$fw. Their rules also apply to the AmneziaWG engines and are not changed by this installer. Make them accept UDP to the engines' ports and forwarding from and to rvawg*, then run again with --allow-host-firewall"
+    say "Note:$fw active (--allow-host-firewall): their rules are not changed; they must accept UDP to the engines' ports and forwarding from and to rvawg*."
+  fi
+
+  # The socket directory may hold only these engines' sockets.
+  for s in "$AWG_SOCK_DIR"/*; do
+    [ -e "$s" ] || continue
+    case "${s##*/}" in
+      rvawg[0-9].sock | rvawg[0-9][0-9].sock) ;;
+      *) die "$AWG_SOCK_DIR holds ${s##*/}, another AmneziaWG interface: --engine awg would take over that directory" ;;
+    esac
+  done
+
+  # AWG_ENGINES for agent.conf: --engines ID=IFACE,..., or default=IFACE.
+  if [ -n "$engines" ]; then
+    old_ifs=$IFS; IFS=,
+    for e in $engines; do
+      id=${e%%=*} i=${e#*=}
+      printf '%s\n' "$id" | grep -Eqx '[a-z0-9][a-z0-9_-]{0,31}' || die "--engines: invalid engine ID in $e"
+      case " $awg_ifaces " in *" $i "*) ;; *) die "--engines: $i is not an engine (--awg)" ;; esac
+    done
+    IFS=$old_ifs
+    awg_engines=$engines
+  elif [ -n "$(conf_value "$ETC/agent.conf" AWG_ENGINES)" ]; then
+    awg_engines=$(conf_value "$ETC/agent.conf" AWG_ENGINES) # kept as it is
+  else
+    # shellcheck disable=SC2086 # interface names, checked above
+    set -- $awg_ifaces
+    [ $# -eq 1 ] || die "several engines: pass --engines ID=IFACE,... (for example default=rvawg0,alt=rvawg1)"
+    awg_engines="default=$1"
+  fi
+}
+
+# put SRC DST MODE installs SRC as DST, root:root MODE (octal without the
+# leading 0), through a temporary file in DST's directory and a rename
+# (S3), and only when DST differs (S4). Sets changed=1 when it wrote.
+put() {
+  if [ -f "$2" ] && [ ! -L "$2" ] && cmp -s "$1" "$2" && [ "$(stat -c '%u:%g %a' "$2")" = "0:0 $3" ]; then
+    return 0
+  fi
+  awg_tmp=$(mktemp "$(dirname "$2")/.${2##*/}.XXXXXX")
+  cat "$1" > "$awg_tmp"
+  chown root:root "$awg_tmp"
+  chmod "0$3" "$awg_tmp"
+  mv -f "$awg_tmp" "$2"
+  awg_tmp=
+  changed=1
+}
+
+# awg_install: users, files, configuration, units; then the network
+# baseline and the engines are started, or reloaded and restarted only
+# where something changed (S4).
+awg_install() {
+  # Users: the engine's own (not in routevpn-uapi), the socket group, and
+  # the Agent in that group.
+  getent group "$UAPI_GROUP" >/dev/null || groupadd --system "$UAPI_GROUP"
+  getent group "$AWG_USER" >/dev/null || groupadd --system "$AWG_USER"
+  if ! id "$AWG_USER" >/dev/null 2>&1; then
+    useradd --system --gid "$AWG_USER" --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$AWG_USER"
+  fi
+  if id -nG "$AWG_USER" | tr ' ' '\n' | grep -qx "$UAPI_GROUP"; then
+    die "$AWG_USER is a member of $UAPI_GROUP: remove it (gpasswd -d $AWG_USER $UAPI_GROUP)"
+  fi
+  agent_restart=0
+  if ! id -nG "$USER_NAME" | tr ' ' '\n' | grep -qx "$UAPI_GROUP"; then
+    usermod -aG "$UAPI_GROUP" "$USER_NAME"
+    agent_restart=1
+    say "Added $USER_NAME to $UAPI_GROUP (the engines' UAPI sockets)."
+  fi
+  install -d -m 0755 -o root -g root "$AWG_LIBEXEC" "$AWG_ETC"
+  for d in "${AWG_TMPFILES%/*}" "${AWG_MODULES%/*}"; do
+    [ -d "$d" ] || install -d -m 0755 -o root -g root "$d"
+  done
+
+  # Files.
+  changed=0
+  put "$work/amneziawg-go-linux-$arch" "$AWG_BIN" 755
+  printf '%s %s\n' "$AWG_ENGINE_TAG" "$AWG_ENGINE_COMMIT" > "$work/version"
+  put "$work/version" "$AWG_BIN.version" 644
+  engine_changed=$changed
+  changed=0; put "$work/routevpn-awg@.service" "$AWG_UNIT" 644; awg_unit_changed=$changed
+  changed=0; put "$work/routevpn-netbase.service" "$NETBASE_UNIT" 644
+  netbase_unit_changed=$changed netbase_changed=$changed
+  changed=0
+  put "$work/routevpn-awg-helper.sh" "$AWG_HELPER" 755
+  put "$work/routevpn-awg.tmpfiles.conf" "$AWG_TMPFILES" 644
+  printf '# The AmneziaWG engines need /dev/net/tun (written by install.sh).\ntun\n' > "$work/modules"
+  put "$work/modules" "$AWG_MODULES" 644
+  netbase_changed=$((netbase_changed | changed))
+
+  # Configuration: netbase.conf and one file per engine (root:root 0644,
+  # which the Agent requires; never sourced).
+  if [ -f "$AWG_ETC/netbase.conf" ] && [ "$(conf_value "$AWG_ETC/netbase.conf" UPLINK4)" = "$awg_uplink" ]; then
+    cp "$AWG_ETC/netbase.conf" "$work/netbase.conf"
+  elif [ -f "$AWG_ETC/netbase.conf" ]; then
+    { grep -v '^UPLINK4=' "$AWG_ETC/netbase.conf" || true; printf 'UPLINK4=%s\n' "$awg_uplink"; } > "$work/netbase.conf"
+  else
+    {
+      say "# RouteVPN AmneziaWG network baseline (docs/install.md). Written by install.sh."
+      say "UPLINK4=$awg_uplink"
+      say "ICMP_ECHO=off"
+    } > "$work/netbase.conf"
+  fi
+  changed=0; put "$work/netbase.conf" "$AWG_ETC/netbase.conf" 644
+  netbase_changed=$((netbase_changed | changed))
+  restart_ifaces=''
+  for spec in $awg_specs; do
+    i=${spec%%:*} rest=${spec#*:}
+    p=${rest%%:*} c=${rest#*:}
+    f=$AWG_ETC/$i.conf
+    if [ -f "$f" ] && [ "$(conf_value "$f" LISTEN_PORT)" = "$p" ] && [ "$(conf_value "$f" IPV4_SUBNET)" = "$c" ]; then
+      cp "$f" "$work/$i.conf" # kept, with any MTU or IPv6 line added by hand
+    else
+      {
+        say "# RouteVPN AmneziaWG engine $i (docs/install.md). Written by install.sh."
+        say "LISTEN_PORT=$p"
+        say "IPV4_SUBNET=$c"
+      } > "$work/$i.conf"
+    fi
+    changed=0; put "$work/$i.conf" "$f" 644
+    if [ "$changed" -eq 1 ]; then
+      netbase_changed=1 restart_ifaces="$restart_ifaces $i" agent_restart=1
+    fi
+  done
+
+  # /run/amneziawg, the TUN device, and systemd.
+  systemd-tmpfiles --create "$AWG_TMPFILES"
+  [ -c /dev/net/tun ] || modprobe tun || die "cannot load the tun module"
+  [ -c /dev/net/tun ] || die "/dev/net/tun is missing"
+  if [ "$awg_unit_changed$netbase_unit_changed" != 00 ]; then systemctl daemon-reload; fi
+
+  # The network baseline before any engine (N6).
+  systemctl is-enabled --quiet routevpn-netbase.service 2>/dev/null ||
+    systemctl enable routevpn-netbase.service >/dev/null 2>&1 || die "cannot enable routevpn-netbase.service"
+  if ! systemctl is-active --quiet routevpn-netbase.service; then
+    systemctl start routevpn-netbase.service || { journalctl -u routevpn-netbase -n 20 --no-pager >&2 || true; die "the network baseline did not load (see above)"; }
+    say "Loaded the nftables table inet routevpn_awg."
+  elif [ "$netbase_changed" -eq 1 ]; then
+    systemctl reload routevpn-netbase.service || { journalctl -u routevpn-netbase -n 20 --no-pager >&2 || true; die "the network baseline did not reload (see above)"; }
+    say "Reloaded the nftables table inet routevpn_awg."
+  fi
+  "$AWG_HELPER" netbase check
+
+  # The engines. A running engine is restarted only when its binary, its
+  # unit or its configuration changed: a restart drops its peers until the
+  # Agent restores them.
+  for i in $awg_ifaces; do
+    u=routevpn-awg@$i.service
+    systemctl is-enabled --quiet "$u" 2>/dev/null || systemctl enable "$u" >/dev/null 2>&1 || die "cannot enable $u"
+    why=''
+    [ "$engine_changed$awg_unit_changed" = 00 ] || why=upgrade
+    case " $restart_ifaces " in *" $i "*) why=configuration ;; esac
+    if ! systemctl is-active --quiet "$u"; then
+      systemctl start "$u" || { journalctl -u "$u" -n 20 --no-pager >&2 || true; die "$u did not start (see above)"; }
+      say "Started the AmneziaWG engine $i."
+    elif [ -n "$why" ]; then
+      systemctl restart "$u" || { journalctl -u "$u" -n 20 --no-pager >&2 || true; die "$u did not restart (see above)"; }
+      say "Restarted the AmneziaWG engine $i ($why)."
+    fi
+  done
+}
+
+# write_conf_awg: agent.conf of an AmneziaWG node. No XUI_* key and no
+# ENGINES (the Agent refuses them with ENGINE_BACKEND=awg); the AWG_* paths
+# and users are the Agent's defaults and are not written.
+write_conf_awg() {
+  say "# RouteVPN Agent configuration (docs/configuration.md)."
+  say "CORE_ADDR=$core"
+  if [ -n "$server_name" ]; then say "CORE_SERVER_NAME=$server_name"; fi
+  say "CORE_CA_FILE=$ETC/core-ca.pem"
+  say "ENGINE_BACKEND=awg"
+  say "AWG_ENGINES=$awg_engines"
+  say "STATE_DIR=$STATE"
+}
+
+# awg_agent: agent.conf, `routevpn-agent check`, enrolment, then the binary
+# and the unit, each replaced only when it changed (S4), and the Agent
+# restarted only when something it reads changed.
+awg_agent() {
+  if [ -n "$ca_file" ]; then
+    [ -f "$ca_file" ] || die "no such file: $ca_file"
+    grep -q 'BEGIN CERTIFICATE' "$ca_file" || die "$ca_file is not a PEM certificate"
+    changed=0; put "$ca_file" "$ETC/core-ca.pem" 644
+    [ "$changed" -eq 0 ] || agent_restart=1
+  fi
+  [ -f "$ETC/core-ca.pem" ] || die "pass --ca-file with the Core's root CA certificate"
+  if [ -f "$ETC/agent.conf" ] && [ "$reconfigure" -eq 0 ]; then
+    grep -qx 'ENGINE_BACKEND=awg' "$ETC/agent.conf" ||
+      die "$ETC/agent.conf is a 3x-ui configuration: add --reconfigure to turn this node into an AmneziaWG node"
+    if [ -n "$core$server_name$engines" ]; then
+      conf_tmp=$(mktemp "$ETC/.agent.conf.XXXXXX")
+      write_conf_awg > "$conf_tmp"
+      cmp -s "$conf_tmp" "$ETC/agent.conf" ||
+        die "$ETC/agent.conf exists: add --reconfigure to apply --core, --server-name or --engines"
+      rm -f "$conf_tmp"; conf_tmp=
+    fi
+  else
+    # --reconfigure keeps the Core of an AmneziaWG agent.conf unless --core
+    # is given.
+    if [ -z "$core" ] && grep -qx 'ENGINE_BACKEND=awg' "$ETC/agent.conf" 2>/dev/null; then
+      core=$(conf_value "$ETC/agent.conf" CORE_ADDR)
+      server_name=$(conf_value "$ETC/agent.conf" CORE_SERVER_NAME)
+    fi
+    [ -n "$core" ] || die "pass --core HOST[:PORT] (the Core's node gateway)"
+    conf_tmp=$(mktemp "$ETC/.agent.conf.XXXXXX")
+    write_conf_awg > "$conf_tmp"
+    if cmp -s "$conf_tmp" "$ETC/agent.conf" 2>/dev/null; then
+      rm -f "$conf_tmp"
+    else
+      chown "root:$USER_NAME" "$conf_tmp" && chmod 0640 "$conf_tmp" && mv -f "$conf_tmp" "$ETC/agent.conf"
+      agent_restart=1
+      say "Wrote $ETC/agent.conf"
+    fi
+    conf_tmp=
+  fi
+
+  if ! as_agent "$new" check --config "$ETC/agent.conf"; then
+    die "fix the FAIL lines above, then run this script again"
+  fi
+  if [ ! -f "$STATE/node.json" ]; then
+    if [ -n "$token_file" ]; then
+      [ -r "$token_file" ] || die "cannot read $token_file"
+      as_agent "$new" enroll --config "$ETC/agent.conf" < "$token_file"
+    else
+      [ -t 0 ] || die "no terminal to ask for the enrolment token: pass --token-file"
+      printf 'Enrolment token (from the Core admin, starts with rvn_enrol_): '
+      stty -echo
+      IFS= read -r token || true
+      stty echo
+      printf '\n'
+      printf '%s\n' "$token" | as_agent "$new" enroll --config "$ETC/agent.conf"
+      token=
+    fi
+    agent_restart=1
+  fi
+
+  if cmp -s "$new" "$BIN"; then
+    rm -f "$new"
+  else
+    mv -f "$new" "$BIN"
+    agent_restart=1
+    say "Installed $("$BIN" version) to $BIN"
+  fi
+  changed=0; put "$work/routevpn-agent.service" "$UNIT" 644
+  if [ "$changed" -eq 1 ]; then systemctl daemon-reload; agent_restart=1; fi
+  systemctl is-enabled --quiet routevpn-agent 2>/dev/null || systemctl enable routevpn-agent >/dev/null 2>&1
+  systemctl is-active --quiet routevpn-agent || agent_restart=1
+  if [ "$agent_restart" -eq 1 ]; then
+    systemctl restart routevpn-agent
+    sleep 2
+  fi
+  if systemctl is-active --quiet routevpn-agent; then
+    say "The RouteVPN Agent is running (AmneziaWG engines:$awg_ifaces). Logs: journalctl -u routevpn-agent -f"
+  else
+    journalctl -u routevpn-agent -n 20 --no-pager >&2 || true
+    die "the service did not start (see the log above)"
+  fi
+}
+
+# keep_forwarding KEY prints why the forwarding sysctl KEY must stay on,
+# and fails when nothing needs it: a sysctl configuration file sets it, or
+# a virtual interface (WireGuard, Docker, a bridge, a tunnel ...) exists.
+# The files are only read.
+keep_forwarding() {
+  case "$1" in
+    net/ipv4/*) re='^[[:space:]]*-?net[./]ipv4[./](ip_forward|conf[./](all|default)[./]forwarding)[[:space:]]*=' ;;
+    *) re='^[[:space:]]*-?net[./]ipv6[./]conf[./](all|default)[./]forwarding[[:space:]]*=' ;;
+  esac
+  for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
+    if [ -f "$f" ] && grep -Eq "$re" "$f"; then printf '%s sets it\n' "$f"; return 0; fi
+  done
+  for d in /sys/class/net/*; do
+    n=${d##*/}
+    if [ "$n" != lo ] && [ ! -e "$d/device" ]; then printf 'interface %s may need it\n' "$n"; return 0; fi
+  done
+  return 1
+}
+
+# awg_restore_sysctl puts back the forwarding settings the helper changed
+# (S6), unless something else on the host relies on them.
+awg_restore_sysctl() {
+  if [ ! -f "$AWG_PREV" ] || [ -L "$AWG_PREV" ] || [ "$(stat -c %u "$AWG_PREV")" -ne 0 ]; then
+    rm -f "$AWG_PREV"
+    return 0
+  fi
+  lines=$(grep -E "$PREV_LINE" "$AWG_PREV" || true)
+  for key in net/ipv4/ip_forward net/ipv6/conf/all/forwarding; do
+    val=$(printf '%s\n' "$lines" | awk -F= -v k="$key" '$1 == k { print $2; exit }')
+    [ -n "$val" ] && [ -f "/proc/sys/$key" ] || continue
+    [ "$(cat "/proc/sys/$key")" != "$val" ] || continue
+    if why=$(keep_forwarding "$key"); then
+      say "Left $key=$(cat "/proc/sys/$key"): $why."
+      continue
+    fi
+    printf '%s\n' "$val" > "/proc/sys/$key"
+    say "Restored $key=$val."
+  done
+  # accept_ra only once IPv6 forwarding is off again.
+  if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || echo 1)" = 0 ]; then
+    printf '%s\n' "$lines" | awk -F= '$1 ~ /\/accept_ra$/ { print $1 " " $2 }' | while read -r key val; do
+      [ -f "/proc/sys/$key" ] && [ "$(cat "/proc/sys/$key")" = 2 ] || continue
+      printf '%s\n' "$val" > "/proc/sys/$key"
+      say "Restored $key=$val."
+    done
+  fi
+  rm -f "$AWG_PREV"
+}
+
+# awg_uninstall (S6): the engines first, then the table (never while an
+# engine interface exists, N6), the forwarding settings, and the files.
+# The users and groups, $STATE and the Agent's group membership are kept.
+# Nothing to do on a node without AmneziaWG files.
+awg_uninstall() {
+  set --
+  for f in "$AWG_UNIT" "$NETBASE_UNIT" "$AWG_BIN" "$AWG_HELPER" "$AWG_TMPFILES" "$AWG_MODULES" "$AWG_ETC" "$AWG_PREV" /sys/class/net/rvawg*; do
+    if [ -e "$f" ]; then set -- "$@" "$f"; fi
+  done
+  if [ $# -eq 0 ] && ! { command -v nft >/dev/null 2>&1 && nft list table inet routevpn_awg >/dev/null 2>&1; }; then
+    return 0
+  fi
+  ifaces=$(
+    for f in "$AWG_ETC"/rvawg*.conf /sys/class/net/rvawg*; do
+      if [ -e "$f" ]; then f=${f##*/}; printf '%s\n' "${f%.conf}"; fi
+    done
+    systemctl list-units --all --plain --no-legend 'routevpn-awg@*' 2>/dev/null |
+      awk '{ sub(/^routevpn-awg@/, "", $1); sub(/\.service$/, "", $1); print $1 }'
+  )
+  for i in $(printf '%s\n' "$ifaces" | grep -Ex 'rvawg[0-9]{1,2}' | sort -u); do
+    systemctl disable --now "routevpn-awg@$i.service" >/dev/null 2>&1 || true
+    say "Stopped the AmneziaWG engine $i."
+  done
+  systemctl disable --now routevpn-netbase.service >/dev/null 2>&1 || true
+  for d in /sys/class/net/rvawg*; do
+    if [ -e "$d" ]; then die "interface ${d##*/} still exists: the table inet routevpn_awg is kept (stop it, then run --uninstall again)"; fi
+  done
+  if command -v nft >/dev/null 2>&1 && nft list table inet routevpn_awg >/dev/null 2>&1; then
+    nft delete table inet routevpn_awg
+    say "Deleted the nftables table inet routevpn_awg."
+  fi
+  awg_restore_sysctl
+  rm -f "$AWG_UNIT" "$NETBASE_UNIT" "$AWG_BIN" "$AWG_BIN.version" "$AWG_HELPER" "$AWG_TMPFILES" "$AWG_MODULES"
+  rm -rf "$AWG_ETC" "$AWG_RUN"
+  rm -f "$AWG_SOCK_DIR"/rvawg*.sock
+  rmdir "$AWG_SOCK_DIR" "$AWG_LIBEXEC" 2>/dev/null || true
+  say "Removed the AmneziaWG engine, its units and $AWG_ETC ($AWG_USER and $UAPI_GROUP are kept)."
+}
+
 if [ "$uninstall" -eq 1 ]; then
   systemctl disable --now routevpn-agent 2>/dev/null || true
+  awg_uninstall
   rm -f "$UNIT" "$BIN"
   systemctl daemon-reload
   say "Removed the service and the binary. $ETC and $STATE are kept (delete them to forget this node)."
@@ -164,6 +775,10 @@ for f in "routevpn-agent-linux-$arch" routevpn-agent.service; do
 done
 install -m 0755 "$work/routevpn-agent-linux-$arch" "$new"
 say "Verified routevpn-agent $("$new" version)"
+if [ "$engine_kind" = awg ]; then
+  awg_files
+  awg_preflight
+fi
 
 # 2. User and directories.
 if ! id "$USER_NAME" >/dev/null 2>&1; then
@@ -171,6 +786,14 @@ if ! id "$USER_NAME" >/dev/null 2>&1; then
 fi
 install -d -m 0750 -o root -g "$USER_NAME" "$ETC"
 install -d -m 0700 -o "$USER_NAME" -g "$USER_NAME" "$STATE"
+
+# --engine awg: engines, network baseline, then the Agent; 3x-ui is not
+# involved (steps 3 to 9 below are the 3x-ui node's).
+if [ "$engine_kind" = awg ]; then
+  awg_install
+  awg_agent
+  exit 0
+fi
 
 # Helpers for 3x-ui.
 

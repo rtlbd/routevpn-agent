@@ -50,6 +50,9 @@ type Options struct {
 	// unmanaged.
 	Sealing *sealing.Key
 	Engine  Engine
+	// Local is the direct AmneziaWG engine's restore interface; required
+	// with ENGINE_BACKEND=awg (the same value as Engine), nil otherwise.
+	Local   LocalEngine
 	Sampler *sysinfo.Sampler
 	Log     *slog.Logger
 	Version string
@@ -85,6 +88,24 @@ type Agent struct {
 	// devices is the AmneziaWG device state by inbound (devices.go).
 	devices       map[int]*deviceState
 	devicesPrimed bool
+
+	// awg is set with ENGINE_BACKEND=awg (local.go); the fields below are
+	// used only then.
+	awg bool
+	// L1/L2: the first refusal (when, on which connection), the current
+	// connection's generation, and whether a refusal is persisted.
+	suspectAt        time.Time
+	suspectGen       uint64
+	connGen          uint64
+	refusedPersisted bool
+	// L4: the highest Core time seen, when (node clock, monotonic), and
+	// what was last persisted.
+	floor, floorAt time.Time
+	savedFloor     time.Time
+	savedOffset    time.Duration
+	// instances and engineRetry belong to startLocal and the watch loop.
+	instances   map[string]string
+	engineRetry map[string]*retryState
 }
 
 // New returns an Agent.
@@ -99,11 +120,22 @@ func New(o Options) *Agent {
 		a.proc.seal, a.proc.nodeID = o.Sealing, o.Node.NodeID
 	}
 	a.proc.onEngineChange = func(ctx context.Context) { a.refreshView(ctx) }
+	a.proc.clock, a.proc.jitter = o.Now, randomJitter
+	if o.Config != nil && o.Config.EngineBackend == config.BackendAWG {
+		a.awg, a.proc.awg, a.proc.local = true, true, o.Local
+	}
 	return a
 }
 
 // Run runs until ctx ends.
 func (a *Agent) Run(ctx context.Context) error {
+	if a.awg {
+		// The engines serve their peers again before the Core is reached
+		// (local.go).
+		if err := a.startLocal(ctx); err != nil {
+			return err
+		}
+	}
 	conn, err := a.o.Dial()
 	if err != nil {
 		return err
@@ -114,6 +146,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	loops := []func(context.Context, *gateway.Conn){
 		a.heartbeatLoop, a.streamLoop, a.monitorLoop, a.handshakeLoop, a.usageLoop, a.driftLoop, a.renewLoop, a.housekeeping,
+	}
+	if a.awg {
+		loops = append(loops, a.engineWatchLoop, a.retryLoop)
 	}
 	for _, f := range loops {
 		wg.Add(1)
@@ -289,11 +324,15 @@ func (a *Agent) heartbeatRequest() *agentv1.HeartbeatRequest {
 	if err == nil && v != nil {
 		down = a.devicesDown(v)
 	}
+	name := "3x-ui"
+	if a.awg {
+		name = "AmneziaWG engine"
+	}
 	switch {
 	case err != nil:
-		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, "3x-ui unreachable: "+err.Error()
+		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, name+" unreachable: "+err.Error()
 	case v == nil:
-		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, "3x-ui not read yet"
+		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, name+" not read yet"
 	case v.Fatal != "":
 		req.EngineStatus, req.EngineMessage = agentv1.EngineStatus_ENGINE_STATUS_DOWN, v.Fatal
 	case len(v.Engines) == 0:
@@ -384,6 +423,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 		req := a.heartbeatRequest()
 		req.PreviousRoundTrip = rtt
 		start := a.now()
+		gen := a.connGeneration()
 		resp, err := conn.Heartbeat(ctx, req)
 		rtt = nil
 		if took := a.now().Sub(start); err == nil && took >= 0 && took <= maxRoundTrip {
@@ -393,8 +433,8 @@ func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 			if ctx.Err() != nil {
 				return
 			}
-			if a.refused(err) {
-				wait = 5 * time.Minute
+			if refused, w := a.refusal(ctx, conn, err, gen); refused {
+				wait = w
 				continue
 			}
 			a.log.Warn("heartbeat failed", slog.String("error", err.Error()))
@@ -424,7 +464,14 @@ func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 			a.clockOffset = off
 		}
 		wait = a.interval
+		off := a.clockOffset
 		a.mu.Unlock()
+		if a.awg {
+			a.accepted()
+			if st := resp.GetServerTime(); st != nil {
+				a.recordCoreTime(st.AsTime(), off)
+			}
+		}
 		if st := resp.GetAdminState(); st != agentv1.AdminState_ADMIN_STATE_ENABLED {
 			a.log.Debug("node administrative state", slog.String("state", st.String()))
 		}
@@ -435,13 +482,19 @@ func (a *Agent) heartbeatLoop(ctx context.Context, conn *gateway.Conn) {
 func (a *Agent) streamLoop(ctx context.Context, conn *gateway.Conn) {
 	wait := time.Duration(0)
 	for a.sleep(ctx, wait) {
+		if a.awg && a.refusedNow() {
+			// L2: no stream until a heartbeat is accepted again.
+			wait = refusedPoll
+			continue
+		}
 		start := a.now()
+		gen := a.connGeneration()
 		err := a.runStream(ctx, conn)
 		if ctx.Err() != nil {
 			return
 		}
-		if a.refused(err) {
-			wait = 5 * time.Minute
+		if refused, w := a.refusal(ctx, conn, err, gen); refused {
+			wait = w
 			continue
 		}
 		if a.now().Sub(start) > time.Minute {
@@ -556,6 +609,9 @@ func (a *Agent) gather(ctx context.Context, first *agentv1.ConnectResponse, cmds
 	batch = []*agentv1.ConnectResponse{first}
 	pid, ok := batchable(first)
 	window := a.o.Config.BatchWindow
+	if ok && window <= 0 && a.awg {
+		return a.drain(batch, pid, cmds)
+	}
 	if !ok || window <= 0 {
 		return batch, nil
 	}
@@ -575,6 +631,26 @@ func (a *Agent) gather(ctx context.Context, first *agentv1.ConnectResponse, cmds
 			}
 			peers[pid] = true
 			batch = append(batch, c)
+		}
+	}
+	return batch, nil
+}
+
+// drain is gather without a window (awg, BATCH_WINDOW=0): the peer
+// commands already queued join the batch, nothing is waited for.
+func (a *Agent) drain(batch []*agentv1.ConnectResponse, pid string, cmds <-chan *agentv1.ConnectResponse) ([]*agentv1.ConnectResponse, *agentv1.ConnectResponse) {
+	peers := map[string]bool{pid: true}
+	for len(batch) < maxBatchCommands {
+		select {
+		case c := <-cmds:
+			pid, ok := batchable(c)
+			if !ok || peers[pid] {
+				return batch, c
+			}
+			peers[pid] = true
+			batch = append(batch, c)
+		default:
+			return batch, nil
 		}
 	}
 	return batch, nil
@@ -697,6 +773,9 @@ func (a *Agent) renew(ctx context.Context, conn *gateway.Conn) error {
 	a.log.Info("certificate renewed", slog.Time("not_after", cert.Leaf.NotAfter))
 	// Present the new certificate from now on (an open TLS connection
 	// keeps the old one); the stream reconnects on the new connection.
+	a.mu.Lock()
+	a.connGen++
+	a.mu.Unlock()
 	if err := conn.Reconnect(); err != nil {
 		a.log.Warn("reconnecting after the renewal failed", slog.String("error", err.Error()))
 	}
@@ -706,7 +785,11 @@ func (a *Agent) renew(ctx context.Context, conn *gateway.Conn) error {
 // housekeeping prunes old tombstones daily.
 func (a *Agent) housekeeping(ctx context.Context, _ *gateway.Conn) {
 	for a.sleep(ctx, time.Hour) {
-		if n, err := a.o.Store.PruneTombstones(a.now()); err != nil {
+		at := a.now()
+		if a.awg {
+			at = a.pruneTime() // L4
+		}
+		if n, err := a.o.Store.PruneTombstones(at); err != nil {
 			a.log.Warn("pruning tombstones failed", slog.String("error", err.Error()))
 		} else if n > 0 {
 			a.log.Info("old tombstones pruned", slog.Int("count", n))
