@@ -4,11 +4,8 @@
 #
 # Engine matrix: xui (the 3x-ui node) and awg (the direct AmneziaWG engine,
 # Phase 1: the pinned amneziawg-go under deploy/'s helper and nftables
-# baseline, test/e2e/run.py main_awg). The awg leg passes only once the
-# engine is built into the Agent (internal/engine/awg wired in
-# cmd/routevpn-agent/awg.go); until then the Agent refuses ENGINE_BACKEND=awg
-# at start and the leg fails at "the node to become healthy". Each leg is its
-# own check: "End-to-end with the Core (xui)" and "(awg)".
+# baseline, test/e2e/run.py main_awg). Each leg is its own check:
+# "End-to-end with the Core (xui)" and "(awg)".
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["ubuntu-latest"] (GitHub-hosted), like routevpn-core's CI.
