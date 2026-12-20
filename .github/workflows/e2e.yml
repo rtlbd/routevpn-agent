@@ -4,8 +4,19 @@
 #
 # Engine matrix: xui (the 3x-ui node) and awg (the direct AmneziaWG engine,
 # Phase 1: the pinned amneziawg-go under deploy/'s helper and nftables
-# baseline, test/e2e/run.py main_awg). Each leg is its own check:
-# "End-to-end with the Core (xui)" and "(awg)".
+# baseline, test/e2e/run.py main_awg), and awg2 (ADR-0048 Phase 2: two awg
+# nodes in two regions against one Core on the revision sync path, the 15 s
+# revocation objective, a 1,000-device burst and the probe peers through
+# deltas, an Agent restart, a restored and a deleted agent.db:
+# test/e2e/two_nodes.py). Each leg is its own check: "End-to-end with the
+# Core (xui)", "(awg)" and "(awg2)".
+#
+# The awg2 leg can pass only once routevpn-core's main has the node
+# gateway's revision sync (ADR-0048 task 2.4) and this repository's Agent
+# its sync client (task 2.5): the Core is taken from core-source@main below,
+# so until the gateway is merged there the leg fails at "node a to report
+# peersync.v1" or "to join revision sync", or at once if the Core's nodegw
+# has no NODE_SYNC_ENABLED yet. docs/testing.md#e2e_engineawg2.
 #
 # Runners: `runs-on` reads the repository variable RUNS_ON (JSON array) and
 # defaults to ["ubuntu-latest"] (GitHub-hosted), like routevpn-core's CI.
@@ -53,6 +64,9 @@ jobs:
             net: "10.250.0"
           - engine: awg
             net: "10.250.1"
+          # Its own /24 (nodes .10 and .11); no far network.
+          - engine: awg2
+            net: "10.250.2"
     env:
       # A project and host ports of its own, so this job cannot collide with
       # routevpn-core's e2e job or other stacks on the same Docker host.
@@ -72,6 +86,21 @@ jobs:
       E2E_PREFIX: rv-agent-e2e-${{ matrix.engine }}
       E2E_NET: ${{ matrix.net }}
       E2E_ENGINE: ${{ matrix.engine }}
+      # awg2 only: the Core's worker makes a node's permanent probe peer
+      # (ADR-0039) only with a probe URL. Nothing needs to answer it: the
+      # probe cannot reach the test's nodes, and the peer is installed
+      # before the handshake. Empty (unset for Compose) on the other legs,
+      # whose engines must hold exactly the test's peers.
+      NODE_PROBE_URL: ${{ matrix.engine == 'awg2' && 'http://probe.invalid/healthz' || '' }}
+      # The Core's revision sync rollout switch (ADR-0048), read by its
+      # nodegw; Compose takes it from here before the Core's .env (false).
+      # awg2: on, and two_nodes.py checks it. awg: off, so the awg leg
+      # covers the mailbox path with an Agent that offers peersync.v1.
+      NODE_SYNC_ENABLED: ${{ matrix.engine == 'awg2' && 'true' || 'false' }}
+      # awg2: at the end, turn the switch off (nodegw recreated), check both
+      # nodes go back to the mailbox and a revoke still removes the key,
+      # then turn it on again (about two minutes).
+      E2E_SYNC_ROLLBACK: ${{ matrix.engine == 'awg2' && '1' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -101,17 +130,25 @@ jobs:
       - name: End-to-end test
         working-directory: agent
         run: CORE_DIR="$GITHUB_WORKSPACE/core" make test-e2e
+      - name: Measurements (awg2)
+        if: always() && matrix.engine == 'awg2'
+        run: cat agent/.e2e-work/awg2-results.json 2>/dev/null || echo "no measurements"
       - name: Logs on failure
         if: failure()
         run: |
           docker logs "$E2E_PREFIX-agent" 2>&1 | tail -n 200 || true
           docker logs "$E2E_PREFIX-node" 2>&1 | tail -n 60 || true
+          for x in a b; do
+            docker logs "$E2E_PREFIX-$x-agent" 2>&1 | tail -n 200 || true
+            docker logs "$E2E_PREFIX-$x-node" 2>&1 | tail -n 60 || true
+          done
           (cd core && docker compose logs --no-color --tail 200) || true
       - name: Tear down
         if: always()
         run: |
-          for c in agent client awg awg2 sink node; do docker rm -f "$E2E_PREFIX-$c" >/dev/null 2>&1 || true; done
+          # awg2 (two_nodes.py): <prefix>-{a,b}-{agent,node} and their volumes.
+          for c in agent client awg awg2 sink node a-agent a-node b-agent b-node; do docker rm -f "$E2E_PREFIX-$c" >/dev/null 2>&1 || true; done
           for n in tun far; do docker network rm "$E2E_PREFIX-$n" >/dev/null 2>&1 || true; done
-          for v in etc state sock; do docker volume rm -f "$E2E_PREFIX-$v" >/dev/null 2>&1 || true; done
+          for v in etc state sock a-etc a-state a-sock b-etc b-state b-sock; do docker volume rm -f "$E2E_PREFIX-$v" >/dev/null 2>&1 || true; done
           (cd core && docker compose down -v) || true
           docker rmi "$ROUTEVPN_IMAGE" >/dev/null 2>&1 || true

@@ -42,6 +42,10 @@ revoked without disturbing the first device's session (no session reset, as
 Agent restart that leaves the engine alone, revocation, a settings change,
 and the logs. It passes only with the engine built into the Agent
 (internal/engine/awg wired in cmd/routevpn-agent/awg.go).
+
+E2E_ENGINE=awg2 (ADR-0048 Phase 2) is two_nodes.py: two awg nodes against one
+Core on the revision sync path. It imports this module for the helpers
+below and runs nothing of main() or main_awg().
 """
 import base64
 import hashlib
@@ -70,8 +74,8 @@ CORE_DIR = os.environ["CORE_DIR"]
 AGENT_IMAGE = os.environ["AGENT_IMAGE"]  # the Agent's release image (Dockerfile)
 ENGINE = os.environ.get("E2E_ENGINE", "xui")
 XUI_IMAGE = os.environ.get("XUI_IMAGE", "")  # E2E_ENGINE=xui
-ENGINE_IMAGE = os.environ.get("ENGINE_IMAGE", "")  # E2E_ENGINE=awg: test/awg/engine-image.sh
-AGENT_BIN = os.environ.get("AGENT_BIN", "")  # E2E_ENGINE=awg: this checkout's Agent binary
+ENGINE_IMAGE = os.environ.get("ENGINE_IMAGE", "")  # E2E_ENGINE=awg, awg2: test/awg/engine-image.sh
+AGENT_BIN = os.environ.get("AGENT_BIN", "")  # E2E_ENGINE=awg, awg2: this checkout's Agent binary
 AWG_IMAGE = os.environ["AWG_IMAGE"]    # the official AmneziaWG client (test/awg/image.sh)
 WORK = os.environ["E2E_WORK"]
 CURL = "curlimages/curl:8.17.0"
@@ -84,8 +88,9 @@ if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", PREFIX) or not re.fullmatch(r"10
 NET = f"{PREFIX}-tun"
 NODE, AGENT, CLIENT, SINK = f"{PREFIX}-node", f"{PREFIX}-agent", f"{PREFIX}-client", f"{PREFIX}-sink"
 OFFICIAL, FAR = f"{PREFIX}-awg", f"{PREFIX}-far"
-if ENGINE not in ("xui", "awg") or (ENGINE == "xui" and not XUI_IMAGE) or (ENGINE == "awg" and not (ENGINE_IMAGE and AGENT_BIN)):
-    raise SystemExit("e2e: E2E_ENGINE must be xui (with XUI_IMAGE) or awg (with ENGINE_IMAGE and AGENT_BIN)")
+if (ENGINE not in ("xui", "awg", "awg2") or (ENGINE == "xui" and not XUI_IMAGE)
+        or (ENGINE in ("awg", "awg2") and not (ENGINE_IMAGE and AGENT_BIN))):
+    raise SystemExit("e2e: E2E_ENGINE must be xui (with XUI_IMAGE), awg or awg2 (with ENGINE_IMAGE and AGENT_BIN)")
 NODE_IP, CLIENT_IP, SINK_IP, OFFICIAL_IP = f"{NET_BASE}.10", f"{NET_BASE}.20", f"{NET_BASE}.30", f"{NET_BASE}.40"
 V4, V6 = "10.70.0.0/24", "fd70::/120"
 PANEL = "http://127.0.0.1:2053/rve2e"
@@ -140,6 +145,21 @@ def wait(what, fn, timeout=90, every=1.0):
             last = e
         time.sleep(every)
     raise SystemExit(f"e2e: timed out waiting for {what} (last: {last})")
+
+
+def wait_or_none(fn, timeout, every=1.0):
+    """wait() that gives up quietly: fn's value, or None at the timeout."""
+    end = time.time() + timeout
+    while True:
+        try:
+            v = fn()
+            if v:
+                return v
+        except Exception:  # noqa: BLE001 - retried until the timeout
+            pass
+        if time.time() >= end:
+            return None
+        time.sleep(every)
 
 
 def check_revoked(probe, what, stop_within=10, still_after=20):
@@ -875,14 +895,15 @@ VOL_ETC, VOL_STATE, VOL_SOCK = f"{PREFIX}-etc", f"{PREFIX}-state", f"{PREFIX}-so
 IPV6 = os.path.exists("/proc/sys/net/ipv6")
 
 
-def in_node(*cmd, input=None, user="0", check_rc=True):
-    return sh("docker", "exec", "-i", "-u", user, NODE, *cmd, input=input, check_rc=check_rc)
+def in_node(*cmd, input=None, user="0", check_rc=True, node=None):
+    """Runs cmd in the node's container (NODE unless node names another)."""
+    return sh("docker", "exec", "-i", "-u", user, node or NODE, *cmd, input=input, check_rc=check_rc)
 
 
-def node_put(path, content, mode, owner="root:root"):
+def node_put(path, content, mode, owner="root:root", node=None):
     """Writes a file in the node as install.sh does: whole, then renamed."""
     in_node("sh", "-c", 'umask 077; t=$(mktemp "$0.XXXXXX") && cat > "$t" && chown "$1" "$t" && chmod "$2" "$t" && mv -f "$t" "$0"',
-            path, owner, mode, input=content)
+            path, owner, mode, input=content, node=node)
 
 
 # A UAPI client in perl (perl-base is in the node image: the helper needs
@@ -896,20 +917,20 @@ while (my $l = <$s>) { print $l; last if $l =~ /^errno=/; }
 '''
 
 
-def uapi(req, user="0"):
-    return in_node("perl", "-e", UAPI_PL, AWG_SOCK, input=req, user=user)
+def uapi(req, user="0", node=None):
+    return in_node("perl", "-e", UAPI_PL, AWG_SOCK, input=req, user=user, node=node)
 
 
 def b64_of_hex(h):
     return base64.b64encode(bytes.fromhex(h)).decode()
 
 
-def engine_state():
+def engine_state(node=None):
     """The engine as `get` shows it. The private key is kept only to derive
     the public key and to look for it in the logs."""
     st = {"public_key": None, "private_hex": None, "listen_port": None, "params": {}, "peers": {}, "errno": None}
     peer = None
-    for line in uapi("get=1\n\n").splitlines():
+    for line in uapi("get=1\n\n", node=node).splitlines():
         k, _, v = line.partition("=")
         if k == "errno":
             st["errno"] = int(v)
@@ -940,8 +961,8 @@ def engine_params_are(st, pairs):
     return all(st["params"].get(k.lower(), "0") == v for k, v in pairs)
 
 
-def engine_pid():
-    return in_node("pgrep", "-x", "amneziawg-go").strip()
+def engine_pid(node=None):
+    return in_node("pgrep", "-x", "amneziawg-go", node=node).strip()
 
 
 def engine_in_sync_awg(admin, node_id, generation=None):
@@ -1138,6 +1159,22 @@ def main_awg():
     check(reported == reported_form(BASE_PARAMS), f"the engine reports the test's parameters ({reported})")
     api("POST", f"/api/v1/admin/nodes/{node_id}/enable", admin)
 
+    # The path is what the node actually does, not what it can do: an Agent
+    # with revision sync (peersync.v1, the Core's ADR-0048 Phase 2) joins it
+    # only when the Core's gateway has NODE_SYNC_ENABLED on, and then has a
+    # vpn_node_sync row. A sync node is reconciled by its Agent, not by the
+    # Core (no periodic, peer_drift or engine_restarted reconciliation): the
+    # steps below expect the same outcomes either way. CI runs this leg with
+    # the switch off: the mailbox path, with a peersync.v1-capable Agent.
+    def sync_rows():
+        return core_sql(f"SELECT count(*) FROM vpn_node_sync WHERE node_id = '{node_id}'")
+    capable = "peersync.v1" in (api("GET", f"/api/v1/admin/nodes/{node_id}", admin).get("capabilities") or [])
+    # The gateway joins a node on the first sync_status of its stream, long
+    # before the node is healthy and in sync; 15 s is ample.
+    synced = capable and bool(wait_or_none(lambda: sync_rows() == "1", 15, 1))
+    check(True, "the node is on revision sync" if synced else
+          f"the node is on the mailbox path ({'peersync.v1-capable Agent, the Core did not join it' if capable else 'no peersync.v1'})")
+
     step("a customer connects a device; the official client on the configuration as issued")
     cust, cust_id = customer()
     plan = api("POST", "/api/v1/admin/plans", admin, {"code": "e2e-awg-" + secrets.token_hex(3), "name": "Agent awg e2e",
@@ -1215,13 +1252,14 @@ def main_awg():
 
     step("drift: a managed peer removed from the engine by hand comes back")
     no_reconcile_pending(node_id)
-    wait_periodic(node_id)
+    if not synced:
+        wait_periodic(node_id)
     mark = len(agent_log_lines())
     uapi(f"set=1\npublic_key={base64.b64decode(pub).hex()}\nremove=true\n\n")
     check(pub not in engine_state()["peers"], "peer removed by hand")
     wait("the Agent to report the drift", lambda: any("peers drifted" in line for line in agent_log_lines()[mark:]), 90, 2)
     check(True, "the Agent detected the drift and reported it")
-    peer = wait("a reconciliation to restore the peer", lambda: engine_state()["peers"].get(pub), 90, 2)
+    peer = wait("the peer to be restored", lambda: engine_state()["peers"].get(pub), 90, 2)
     check(peer["allowed"] == [addr1], "peer restored with its address")
     wait("the tunnel after the repair", lambda: far_ok(OFFICIAL), 60, 2)
     check(True, "tunnel works again")
@@ -1238,10 +1276,14 @@ def main_awg():
           f"a new engine process with the same key, settings and peer, {time.time() - killed:.1f} s after the kill")
     q = ("SELECT count(*) FROM jobs WHERE kind = 'vpn.reconcile_node' AND status = 'succeeded' AND payload->>'reason' = 'engine_restarted' "
          f"AND payload->>'node_id' = '{node_id}' AND created_at >= '{since}'")
-    wait("the Core's engine_restarted reconciliation", lambda: int(core_sql(q)) > 0, 90, 2)
-    check(True, "the Agent reported the restart and the Core reconciled")
+    if not synced:
+        wait("the Core's engine_restarted reconciliation", lambda: int(core_sql(q)) > 0, 90, 2)
+        check(True, "the Agent reported the restart and the Core reconciled")
     wait("the tunnel after the engine restart", lambda: far_ok(OFFICIAL), 60, 2)
     check(True, "tunnel works again after the engine restart")
+    if synced:
+        check(core_sql(q.replace("status = 'succeeded'", "true")) == "0",
+              "revision sync: the Agent restored the engine from its store, without a Core reconciliation")
 
     step("the Agent restarts and leaves the engine alone")
     no_reconcile_pending(node_id)
@@ -1302,6 +1344,8 @@ def main_awg():
     sh("docker", "rm", "-f", OFFICIAL)
 
     step("logs")
+    check(sync_rows() == ("1" if synced else "0"),
+          f"the node stayed on the {'revision sync' if synced else 'mailbox'} path throughout")
     logs = agent_logs()
     r = subprocess.run(["docker", "logs", NODE], capture_output=True, text=True)
     node_logs = r.stdout + r.stderr
@@ -1318,6 +1362,8 @@ def main_awg():
 
 
 if __name__ == "__main__":
+    if ENGINE == "awg2":
+        raise SystemExit("e2e: E2E_ENGINE=awg2 is test/e2e/two_nodes.py (run.sh starts it)")
     try:
         main_awg() if ENGINE == "awg" else main()
     except BaseException:
