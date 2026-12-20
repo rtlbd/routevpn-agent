@@ -120,7 +120,7 @@ func (s *Store) PutDesiredMany(m map[string]Desired) error {
 	if len(m) == 0 {
 		return nil
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *bolt.Tx) error {
 		b, err := desiredBucket(tx)
 		if err != nil {
 			return err
@@ -128,6 +128,9 @@ func (s *Store) PutDesiredMany(m map[string]Desired) error {
 		for id, d := range m {
 			raw, err := json.Marshal(d)
 			if err != nil {
+				return err
+			}
+			if err := setExpiry(tx, id, getDesired(tx, id), d.NotAfter); err != nil {
 				return err
 			}
 			if err := b.Put([]byte(id), raw); err != nil {
@@ -141,9 +144,14 @@ func (s *Store) PutDesiredMany(m map[string]Desired) error {
 // PutDesiredSet replaces the whole desired set with m in one transaction
 // (a Core Reconcile). complete also records MetaDesiredComplete.
 func (s *Store) PutDesiredSet(m map[string]Desired, complete bool) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketDesired) != nil {
 			if err := tx.DeleteBucket(bucketDesired); err != nil {
+				return err
+			}
+		}
+		if tx.Bucket(bucketExpiry) != nil {
+			if err := tx.DeleteBucket(bucketExpiry); err != nil {
 				return err
 			}
 		}
@@ -157,6 +165,9 @@ func (s *Store) PutDesiredSet(m map[string]Desired, complete bool) error {
 				return err
 			}
 			if err := b.Put([]byte(id), raw); err != nil {
+				return err
+			}
+			if err := setExpiry(tx, id, nil, d.NotAfter); err != nil {
 				return err
 			}
 		}
@@ -173,12 +184,15 @@ func (s *Store) DeleteDesired(peerIDs []string) error {
 	if len(peerIDs) == 0 {
 		return nil
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *bolt.Tx) error {
 		b, err := desiredBucket(tx)
 		if err != nil {
 			return err
 		}
 		for _, id := range peerIDs {
+			if err := setExpiry(tx, id, getDesired(tx, id), time.Time{}); err != nil {
+				return err
+			}
 			if err := b.Delete([]byte(id)); err != nil {
 				return err
 			}
@@ -193,9 +207,12 @@ func (s *Store) DeleteDesired(peerIDs []string) error {
 // RevokeDesired deletes the peer's desired and applied records and raises
 // its tombstone to gen (never lowers it), in one transaction.
 func (s *Store) RevokeDesired(peerID string, gen uint64, now time.Time) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *bolt.Tx) error {
 		b, err := desiredBucket(tx)
 		if err != nil {
+			return err
+		}
+		if err := setExpiry(tx, peerID, getDesired(tx, peerID), time.Time{}); err != nil {
 			return err
 		}
 		if err := b.Delete([]byte(peerID)); err != nil {
@@ -232,7 +249,7 @@ func (s *Store) SetRefusedAt(t time.Time) error {
 
 // ClearRefused forgets the refusal.
 func (s *Store) ClearRefused() error {
-	return s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bucketMeta).Delete([]byte(MetaRefusedAt)) })
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error { return tx.Bucket(bucketMeta).Delete([]byte(MetaRefusedAt)) })
 }
 
 // TimeFloor returns the highest Core time recorded and the clock offset;
@@ -258,7 +275,7 @@ func (s *Store) TimeFloor() (floor time.Time, offset time.Duration, err error) {
 // SetTimeFloor records the Core time floor (never lowered) and the clock
 // offset in one transaction.
 func (s *Store) SetTimeFloor(floor time.Time, offset time.Duration) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		m := tx.Bucket(bucketMeta)
 		if raw := m.Get([]byte(MetaCoreTimeFloor)); raw != nil {
 			if old, err := time.Parse(time.RFC3339Nano, string(raw)); err == nil && old.After(floor) {

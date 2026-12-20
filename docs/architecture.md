@@ -294,6 +294,9 @@ a peer listed twice, or more than 131,072 peers in one message is
   unset until Phase 3). When it passes in the Core's clock (node clock
   plus the heartbeat's offset), the sync loop removes the peer locally,
   also without the Core: a remove at its generation, reported as such.
+  A renewal (the same key, addresses and engine at another generation,
+  only `not_after` changed) never touches the engine: see
+  [Fleet nodes](#fleet-nodes-fleet_addressv1).
 
 **Snapshots.** Chunks are staged in `staging/<snapshot_id>/<index>` and
 survive a stream break or a restart. `SNAPSHOT_END` validates: the BEGIN's
@@ -309,11 +312,12 @@ follows it on the stream.
 
 **Store.** `meta store_id` (a random UUID, created with the store, before
 the first dial); bucket `sync` → `cursor` `{node_id, durable_revision,
-snapshot_revision, snapshot_id, next_expiry, updated_at}` (another node's
-cursor reads as none); bucket `peerstate`, `peer_id` → `{gen, op
-upsert|remove, status pending|applied|failed, last_error, retryable,
-attempts, reported, reported_at, removing, updated_at}`; bucket `staging`.
-They are created on the first write: a 3x-ui node's `agent.db` never has
+snapshot_revision, snapshot_id, next_expiry, expiry_indexed, updated_at}`
+(another node's cursor reads as none); bucket `peerstate`, `peer_id` →
+`{gen, op upsert|remove, status pending|applied|failed, last_error,
+retryable, attempts, reported, reported_at, removing, updated_at}`;
+bucket `staging`; bucket `expiry`, the local expiry index (below). They
+are created on the first write: a 3x-ui node's `agent.db` never has
 them.
 
 **Status and reports.**
@@ -329,6 +333,8 @@ them.
   failed the Agent's checks (the Core desires those too), except peers at
   or below their tombstone; removed peers are not in it. Golden vectors
   (`internal/store/sync_test.go`, computed independently):
+  The digest and `desired_count` are cached in memory until a store write
+  that can change them (below, [Fleet nodes](#fleet-nodes-fleet_addressv1)).
   `{00000000-0000-4000-8000-00000000000a: 1}` →
   `5dadf5d3eb4136a1502e067c4786f872b63b8c7fc212a611a22f4dfa60540475`;
   the four peers `a0000000-0000-4000-8000-000000000001` 1,
@@ -538,4 +544,129 @@ them.
   ones) removes such keys, and the Core enforces expiry on the mailbox.
   A mailbox `RevokePeer` for such a peer finds its key only if the
   engine saw it since the Agent started.
+
+## Fleet nodes (`fleet_address.v1`)
+
+Phase 3 of Instant Connect (the Core's ADR-0048 and its Phase 3 plan):
+on a fleet node every eligible device has one installation whose address
+comes from the fleet range and is the same on every fleet node. The Core
+gives such installations only to nodes that advertise
+`fleet_address.v1`. No protocol field is new: renewals and expiry use
+`Peer.not_after`, which the Agent already stores and enforces.
+
+**Capability.** `fleet_address.v1` is advertised (in every heartbeat,
+after `peersync.v1`) only when all hold:
+- `ENGINE_BACKEND=awg` with revision sync (`peersync.v1`; a 3x-ui Agent
+  never advertises either);
+- exactly one engine in `AWG_ENGINES`;
+- that engine's `IPV4_SUBNET` is exactly `10.200.0.0/16` (the fleet range,
+  `config.AWGFleetIPv4`), so every fleet address fits it.
+
+It is computed once at start from the configuration (`fleetNode`,
+`internal/agent/agent.go`) and, like every capability, never follows the
+engine's state: an engine that is down, unreadable or restarting does not
+withdraw it. It changes only when the Agent restarts with another
+configuration or another binary (an upgrade or a downgrade). The Agent
+therefore applies no hysteresis of its own; the Core applies the
+10-minute hysteresis before it acts on a capability that disappeared
+(for example a downgrade that is rolled back). Code and tests:
+`internal/agent/agent.go`, `internal/agent/fleet_test.go`
+(`TestFleetAddressCapability`, `TestFleetAddressCapabilityIsFixed`).
+
+**Renewals never touch the engine.** The Core renews a fleet
+installation by sending it again at a higher generation with the new
+`not_after` (the subscription's new end). An upsert whose public key,
+addresses and engine equal the stored desired record, of a peer the
+engine holds as applied at that record's generation (its applied record
+is at that generation, and its peer state, if any is kept, is that
+upsert, applied, with no older key left to drop), is a **renewal**. It is
+stored in the same transaction as the delta (or snapshot) that carried
+it: the desired record gets the new generation and `not_after`, the
+expiry index moves, the applied record gets the new generation, and the
+peer state becomes an applied upsert at the new generation, unreported.
+There is no engine work at all: no `Inspect`, no `Apply`, no removal and
+re-creation (so no session reset on the node), no usage flush and no new
+usage epoch (the counters run on). The apply loop is woken only to report
+the outcome: `PeerApplyStatus` UPSERT ok at the new generation, like any
+applied upsert. Anything else (a new key or address, another engine, a
+peer whose earlier generation is still pending or failed, an invalid
+upsert) is engine work as before. `TestRenewalDoesNotTouchTheEngine` wraps
+the engine and counts every call: a renewal makes none (without the rule
+it made two: `Inspect` and `Apply`). The real engine is not involved, so
+there is no real-engine test of this path; the end-to-end renewal without
+a reset is the Phase 3 fleet scenario (A6, not yet written).
+
+**Local expiry index.** Bucket `expiry` maps `<not_after><peer_id>`
+(8 bytes big-endian Unix nanoseconds, then the peer ID) to nothing, for
+every desired record with a `not_after`. Every write of a desired record
+keeps it (sync upserts, removes, renewals, mailbox `EnsurePeer`,
+`RevokePeer`, `Reconcile`, and the deletion of unreadable records); an
+entry is acted on only when the desired record still has that
+`not_after`, so a stale one is just deleted. The cursor's
+`expiry_indexed` says it is complete: a cursor from before the index (or
+from deltas alone) builds it once, at its first due expiry or at the next
+snapshot commit, which also builds it when there was no cursor of this
+node (a join). Leaving revision sync drops it. Local expiry
+(`ExpireDesired`) reads only the cursor until `next_expiry` is due, then
+only the due part of the index: at most 4,096 peers
+(`store.MaxExpiryPerCall`) in one transaction, with `next_expiry` left
+due while more remain, so a mass expiry never holds the store's write
+lock (which the receipt path also needs) for long. After a renewal the
+cursor's `next_expiry` may still be the old, earlier time: the call then
+finds nothing due in the index and moves `next_expiry` on (one small
+transaction).
+
+**Status digest cache.** `SyncStatus` (the first message of every stream,
+every 60 s, every heartbeat, after a snapshot commit) caches the digest,
+`desired_count` and whether a desired record was unreadable, keyed by a
+count of store writes that can change them. Every write in
+`internal/store` goes through one of three helpers: `update` invalidates
+(deltas, `REMOVE_ONLY`, snapshot commits, renewals, `LeaveSync`, the
+cursor reset, mailbox desired writes and revocations, tombstones,
+restores); `updateIfChanged` invalidates only when the write deleted or
+removed something (`PruneSyncStates` on the 60 s tick, `PruneTombstones`,
+`ExpireDesired`); `updateKeepsDigest` never does, and only for writes
+that cannot change the digest's inputs (desired records, tombstones, and
+the existence, op and generation of peer states): usage, applied records,
+outcomes, reported marks, meta, engine settings, snapshot staging. The
+count is bumped after the commit, so a status that read older data is
+never cached under the newer count. `failed_peers` and `pending_peers`
+are still counted from the peer states on every status (applied states
+are skipped without reading their desired record).
+`TestEveryWriteInvalidatesOrIsListed` parses the package and fails when a
+write uses bbolt directly or a helper other than the one its list says;
+`TestDigestCacheFollowsEveryWrite` checks the cached status against a full
+recomputation after every write path.
+
+Measured at 65,000 desired peers (`go test -run '^$' -bench Fleet
+-benchtime 10x -benchmem ./internal/store/`; a shared 4-core 2.3 GHz
+Xeon VM, Go 1.27.5, the temporary directory on tmpfs; "before" is the
+same benchmark adapted to the code before this change, on the same
+tmpfs; "after" is two runs of the final code, whose allocation counts
+were identical while the times varied with the host's load):
+
+| | Before | After |
+|---|---|---|
+| status, desired set unchanged since the last one | 143 ms (whenever anything in the store had changed) | 0.010 to 0.014 ms (cached) |
+| status after a change of the desired set | 161 ms | 184 to 187 ms (recomputed once) |
+| status during a backfill (65,000 pending states) | 242 ms | 189 to 267 ms (states still counted) |
+| local expiry due, nothing expired (renewed) | 92 ms, a full scan under the write lock | 0.24 to 0.26 ms |
+| local expiry of one peer | 87 ms | 0.18 to 0.39 ms |
+| local expiry of all 65,000 at one instant | 607 ms in one transaction | 707 to 944 ms in 16 transactions, the longest 60 to 89 ms |
+| building the expiry index (once) | none | 132 to 166 ms |
+| one commit that changes nothing (bbolt's floor) | 0.11 ms | 0.10 to 0.12 ms |
+
+On a disk the commits cost more (fsync): the same run against the VM's
+disk measured 0.4 to 0.5 ms for an expiry with nothing or one peer due,
+96 ms for the longest mass-expiry transaction, and 0.3 to 0.6 ms for an
+empty commit. A store with 65,000 desired peers was 118 MB.
+
+**Limitations.**
+- `pending_peers` and `failed_peers` read every kept peer state on each
+  status: during a 65,000-peer backfill that is 0.2 to 0.3 s a status.
+- The digest is recomputed (about 0.19 s at 65,000) after each write
+  that changes the desired set, at most once per status read.
+- A renewal of a peer whose earlier generation is not yet applied goes
+  through the engine like any upsert (the awg engine then finds it
+  exact and sends no `set`, but reads the engine).
 

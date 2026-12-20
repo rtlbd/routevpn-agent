@@ -53,7 +53,7 @@ by a shell:
 | Key | Default | Meaning |
 |---|---|---|
 | `LISTEN_PORT` | required | UDP port, 1–65535, different for every engine. |
-| `IPV4_SUBNET` | required | The engine's IPv4 pool: a network address, /16 to /29, inside the phase 1 fleet range `10.200.0.0/16`. Engines' subnets must not overlap. |
+| `IPV4_SUBNET` | required | The engine's IPv4 pool: a network address, /16 to /29, inside the phase 1 fleet range `10.200.0.0/16`. Engines' subnets must not overlap. Exactly `10.200.0.0/16` on the only engine of `AWG_ENGINES` makes the node a fleet node: the Agent then advertises `fleet_address.v1` (read at start; a change needs a restart). See [architecture.md](architecture.md#fleet-nodes-fleet_addressv1). |
 | `IPV6_SUBNET` | (none) | Optional unique local (`fc00::/7`) network, /64 to /120. Phase 1 is IPv4 only. |
 | `MTU` | `1420` | Interface MTU, 1280–1420 (used by the helper; the Agent only validates it). |
 

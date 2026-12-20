@@ -55,6 +55,20 @@ tests' fake UAPI server (`fakeuapi_test.go`, structured like
 | F20 | `listen_port` rebinds the UDP socket even when unchanged | `device/uapi.go:316-331`, `device/device.go:525-562` | source |
 | F21 | Engine error messages can carry values (`allowed_ip` parse errors print the address) | `device/uapi.go:696-699`, `240` | real |
 
+**Fleet nodes** (ADR-0048 Phase 3). A node with exactly one engine whose
+IPv4 subnet is the whole fleet range `10.200.0.0/16` advertises
+`fleet_address.v1` (with revision sync); the Core then gives it fleet
+installations, whose addresses are the same on every fleet node. A
+renewal of such an installation (only the generation and `not_after`
+change) is stored without any engine call, so it never resets a session
+or restarts a peer's counters
+([architecture.md](architecture.md#fleet-nodes-fleet_addressv1)). One /16
+holds 65,533 peers (65,532 devices and the Core's probe; the network
+address, `.0.1` and the broadcast address are never handed out), fewer
+than `MaxPeers`; the adapter's scale test
+has not yet been run at that size (it stops at 30,000,
+[testing.md](testing.md)).
+
 A userspace engine keeps its peers in memory only: an engine that is not
 running holds no peer, and a restarted engine (a new instance) starts empty with no
 key (the Agent restores it, `internal/agent`). An engine that kept running
