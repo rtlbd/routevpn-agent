@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -437,5 +438,52 @@ func TestHandshakeLoopBatches(t *testing.T) {
 	}
 	if a.activePeers != maxBatch+1 {
 		t.Errorf("active peers = %d", a.activePeers)
+	}
+}
+
+// On a node without revision sync, a public key no peer names is not
+// drift: PeerDrift carries peer IDs only (the Core's periodic Reconcile
+// removes such a key), nothing is sent and nothing is logged for it.
+func TestUnownedKeyIsNotDriftWithoutSync(t *testing.T) {
+	st := newStore(t)
+	eng := newFakeEngine()
+	logs := &logBuffer{}
+	a := newTestAgent(t, agentOpts{eng: eng, st: st, log: newLog(logs)})
+	if a.proc.sync != nil {
+		t.Fatal("a non-awg Agent has revision sync")
+	}
+	a.setView(testView(), nil)
+	setApplied(t, st, map[string]string{uid(1): "default"})
+	eng.clients = func() (map[string]*engine.Current, error) {
+		return map[string]*engine.Current{uid(1): client(1)}, nil
+	}
+	foreign := engine.KeyString(key(9))
+	eng.owners = func() map[string]string {
+		return map[string]string{engine.KeyString(key(1)): engine.Email(uid(1)), foreign: ""}
+	}
+	if ids, err := a.Drift(context.Background()); err != nil || len(ids) != 0 {
+		t.Fatalf("Drift = %v, %v; want none", ids, err)
+	}
+	ch := a.openSend(8)
+	a.reportDrift(context.Background())
+	if msgs := drain(ch); len(msgs) != 0 {
+		t.Fatalf("sent %v", msgs)
+	}
+	if out := logs.String(); out != "" {
+		t.Fatalf("logged: %s", out)
+	}
+	if len(reconcileCalls(eng)) != 0 {
+		t.Fatal("reconciled")
+	}
+
+	// A drifted peer next to it: PeerDrift names the peer only.
+	eng.clients = func() (map[string]*engine.Current, error) { return map[string]*engine.Current{}, nil }
+	a.reportDrift(context.Background())
+	msgs := drain(ch)
+	if len(msgs) != 1 || !slices.Equal(msgs[0].GetEvent().GetPeerDrift().GetPeerIds(), []string{uid(1)}) {
+		t.Fatalf("sent %v, want PeerDrift for %s", msgs, uid(1))
+	}
+	if out := logs.String(); strings.Contains(out, "no peer names") || strings.Contains(out, foreign) {
+		t.Fatalf("logged: %s", out)
 	}
 }

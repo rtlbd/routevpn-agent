@@ -57,7 +57,12 @@ tests' fake UAPI server (`fakeuapi_test.go`, structured like
 
 A userspace engine keeps its peers in memory only: an engine that is not
 running holds no peer, and a restarted engine (a new instance) starts empty with no
-key (the Agent restores it, `internal/agent`).
+key (the Agent restores it, `internal/agent`). An engine that kept running
+while the Agent restarted keeps its peers; on a revision sync node the
+Agent then does not restore it from `agent.db` at all
+([architecture.md](architecture.md#revision-sync-peersyncv1), "Restored or
+reverted `agent.db`"). A node that left revision sync (a mailbox peer
+command dropped its cursor) restores at once, as one that never synced.
 
 ## UAPI subset written (U7)
 
@@ -101,7 +106,7 @@ the engine (UAPI has no names; the Agent's store maps IDs to keys through
 | `Inspect` | per engine: socket checks + `get` (cached at most `StateTTL`, reused only for the same instance). The public key is derived from `private_key`, whose bytes are wiped at once. Parameters are mapped back (`header_protection_key` hex → base64, defaults left out: H*n* = *n*, S3/S4 = 0, ContentPaddingAddition = 0; switch 1 → `on`) and checked with `engine.CheckParams`. Down, refused, keyless, wrong port, bad parameters, or overlapping a host network → `Problems`, not `Engines`; never an error for one engine. `XrayRunning` = every engine reachable and keyed; `XrayUptime` counts from when the newest current instance was first seen, so a restarted engine triggers `EngineRestarted`. `InboundID` synthetic, `Tag` = interface, versions empty |
 | `Apply` / `Ensure` | validate, plan, batches, read-back (below). Removals look on every configured engine |
 | `Reconcile` | the same over the view's engines only; every key there that is not a desired peer's on its engine is removed, foreign keys included, except keys of desired peers that failed |
-| `Remove` | the key from `Directory.Peer` at call time (plus the key last seen for the ID), removed from every engine and read back |
+| `Remove` | the key from `Directory.Peer` at call time (plus the key last seen for the ID), removed from every engine and read back. With revision sync the Agent's `Directory.Peer` returns the record a pending remove kept when the desired record is already gone ([architecture.md](architecture.md#revision-sync-peersyncv1)) |
 | `Clients` | peers of the engines usable at the last Inspect, named via `Directory.Peers`; `Extras` when a preshared key, a keepalive, or addresses other than the desired ones; owner `""` for a key no desired peer has |
 | `Handshakes` | from `get`; `Online` when the last handshake is under 180 s old; no device events (nil) |
 | `SetEngine` | one device-only set (U9), then a fresh `get` that must show the key's public half and exactly these parameters; nothing written when the engine already runs them; `listen_port` written only when it differs (F20). Accepts the static `Info` from `Configured` (only `ID` is used) |
@@ -201,7 +206,14 @@ The Agent has no metrics endpoint; there are none for this engine.
   (the Agent's key-change path calls `Remove` while the Directory still has
   the old key) or when this process saw the old key; otherwise the old key
   blocks the new one's address (`ErrPrecondition`) until a Reconcile
-  removes it.
+  removes it (on a revision sync node, the Agent's own local reconcile,
+  every 15 minutes and on drift: [architecture.md](architecture.md#revision-sync-peersyncv1)).
+  On a sync node a key that no peer names is drift itself: the drift check
+  (`DRIFT_INTERVAL`: 60 s by default on awg, 30 s at least) starts that local reconcile at once.
+  A node that left revision sync (its first mailbox `EnsurePeer`,
+  `RevokePeer` or `Reconcile` drops the sync cursor) runs no local
+  reconcile: the Core's mailbox `Reconcile` removes such keys, as on any
+  awg node that never synced.
 - Two peers swapping addresses in one call: the second fails
   (`ErrPrecondition`, the address is still held) and succeeds on retry.
 - A removal re-sent for a key the engine no longer holds briefly creates

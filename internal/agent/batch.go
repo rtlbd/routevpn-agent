@@ -61,7 +61,31 @@ func (p *processor) handleBatch(ctx context.Context, cmds []*agentv1.ConnectResp
 		}
 	}
 	if len(todo) > 0 {
-		p.applyBatch(ctx, cmds, todo, res, now)
+		// Mailbox peer commands: the older sync store must not undo them.
+		if err := p.leaveSync(ctx); err != nil {
+			// Still synced: the revocations are carried out as sync
+			// removals; the EnsurePeers are refused.
+			var revs []int
+			for _, i := range todo {
+				if cmds[i].GetRevokePeer() != nil {
+					revs = append(revs, i)
+				} else {
+					res[i] = failure(cmds[i].GetCommandId(), err)
+				}
+			}
+			if len(revs) > 0 {
+				ids := make([]string, len(revs))
+				rs := make([]*agentv1.RevokePeer, len(revs))
+				for k, i := range revs {
+					ids[k], rs[k] = cmds[i].GetCommandId(), cmds[i].GetRevokePeer()
+				}
+				for k, r := range p.revokeSynced(ctx, ids, rs, err) {
+					res[revs[k]] = r
+				}
+			}
+		} else {
+			p.applyBatch(ctx, cmds, todo, res, now)
+		}
 	}
 	for i, cmd := range cmds {
 		if id := cmd.GetCommandId(); id != "" {

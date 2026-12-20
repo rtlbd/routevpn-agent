@@ -65,6 +65,9 @@ message ConnectResponse {
     // Requires the capability "engine_settings.v1" (ADR-0035).
     EnsureEngine ensure_engine = 13;
     ExportEngineKey export_engine_key = 14;
+    // Requires the capability "peersync.v1" (ADR-0048). Built by the
+    // gateway from the node's change log; not stored in the mailbox.
+    PeerSync peer_sync = 15;
   }
 }
 
@@ -116,6 +119,14 @@ message Peer {
   // The engine (EngineInfo.engine_id) the peer belongs to. Empty means
   // "default", the only engine of an Agent that reports one engine.
   string engine_id = 5;
+  // Local expiry (ADR-0048): when this time passes in the Core's clock
+  // (HeartbeatResponse.server_time gives the offset), the Agent removes
+  // the peer itself, also without a connection to the Core. The Agent
+  // enforces it only when set; unset means no expiry. Only PeerSync may
+  // set it, and the Core leaves it unset until Phase 3 (renewals as
+  // upserts at a higher generation). EnsurePeer and Reconcile never set
+  // it.
+  google.protobuf.Timestamp not_after = 6;
 }
 
 // EnsurePeer creates the peer, or updates it if it differs. Idempotent.
@@ -143,6 +154,98 @@ message Reconcile {
   string snapshot_id = 2;
 }
 
+// PeerSyncMode says what a PeerSync carries.
+enum PeerSyncMode {
+  PEER_SYNC_MODE_UNSPECIFIED = 0;
+  // The node's changes in (from_revision, to_revision].
+  PEER_SYNC_MODE_DELTA = 1;
+  // Starts snapshot snapshot_id: the node's full desired set at
+  // to_revision, in chunk_count chunks. Carries no peers.
+  PEER_SYNC_MODE_SNAPSHOT_BEGIN = 2;
+  // One chunk (chunk_index) of snapshot snapshot_id: upserts for the
+  // desired peers and removes, at their generation, for peers being
+  // revoked. Peers are ordered by peer_id across the chunks.
+  PEER_SYNC_MODE_SNAPSHOT_CHUNK = 3;
+  // Ends snapshot snapshot_id. Carries no peers. The Agent validates all
+  // chunks, then, in one transaction, replaces its desired set with the
+  // snapshot's upserts, records tombstones for its removes and sets its
+  // cursor to to_revision.
+  PEER_SYNC_MODE_SNAPSHOT_END = 4;
+  // Removes sent while a snapshot is in transfer (removes are never held
+  // back). Removes only; from_revision and to_revision are 0. The Agent
+  // removes the peers from the engine and keeps tombstones, but changes
+  // neither its desired set nor its cursor: the delta after the snapshot
+  // carries the same removes again.
+  PEER_SYNC_MODE_REMOVE_ONLY = 5;
+}
+
+// PeerSync delivers the node's desired peers as node-scoped revisions
+// (ADR-0048). Semantics:
+// docs/grpc/agent-protocol.md#revision-sync-peersyncv1.
+//
+// Only for Agents that advertise "peersync.v1". An Agent advertises it
+// only with ENGINE_BACKEND=awg, and the gateway also requires
+// HostInfo.engine_backend "awg"; 3x-ui nodes keep the mailbox commands.
+// The capability string versions this protocol.
+//
+// The Agent answers each PeerSync with one CommandResult carrying a
+// SyncAck, sent after the durable write and before any engine change.
+// Engine outcomes come later as PeerApplyStatus events. Every PeerSync is
+// idempotent: a delta whose to_revision is not above the Agent's cursor,
+// and a snapshot chunk already stored, change nothing and are
+// acknowledged. Each message stays under the 4 MiB message limit.
+//
+// The enclosing ConnectResponse carries no deadline: contiguity of the
+// cursor makes a late PeerSync harmless. Revisions are uint64 on the
+// wire; the Core rejects any value above 2^63-1. A decommissioned node
+// gets no "remove all" message: the Agent's wipe when the gateway refuses
+// its certificate covers it.
+message PeerSync {
+  // The node this message is for (UUID); must equal the authenticated
+  // node. The Agent answers a PeerSync for any other node with
+  // INVALID_ARGUMENT and applies nothing.
+  string node_id = 1;
+  PeerSyncMode mode = 2;
+  // DELTA: the cursor this delta continues from. The Agent applies a
+  // delta only when from_revision equals its durable_revision. Otherwise
+  // (and to_revision is above its cursor) it applies nothing and answers
+  // FAILED_PRECONDITION with a SyncAck carrying its actual cursor; the
+  // gateway resumes from that cursor.
+  uint64 from_revision = 3;
+  // DELTA: the revision the Agent's cursor moves to. SNAPSHOT_BEGIN and
+  // SNAPSHOT_END: the snapshot's target revision.
+  uint64 to_revision = 4;
+  // Snapshot modes: the snapshot (UUID). A retried transfer of the same
+  // snapshot keeps the ID and has identical chunks; a snapshot with a
+  // different ID discards any staged chunks of an earlier one.
+  string snapshot_id = 5;
+  // SNAPSHOT_CHUNK: the chunk, from 0 to chunk_count - 1.
+  uint32 chunk_index = 6;
+  // Snapshot modes: the number of chunks, at least 1 (an empty set is
+  // one empty chunk).
+  uint32 chunk_count = 7;
+  // Peers to create or update, at the given generation (an upsert not
+  // above the peer's desired generation or tombstone is ignored).
+  // DELTA and SNAPSHOT_CHUNK. Snapshots carry probe peers like any other.
+  repeated Peer upsert = 8;
+  // Peers to remove, at their generation (DELTA, SNAPSHOT_CHUNK for peers
+  // being revoked, and REMOVE_ONLY). Applied before `upsert`.
+  repeated PeerRemove remove = 9;
+  // 1 for enforcement changes (revocations, ADR-0048 decision 26), 0
+  // otherwise. The Agent applies a priority-1 message at once, without
+  // its batch window.
+  uint32 priority = 10;
+}
+
+// PeerRemove removes one peer at a generation (ADR-0048). The Agent
+// ignores it when the peer's desired generation is higher (a newer
+// re-creation). Otherwise it removes the peer and keeps a tombstone at
+// `generation`, as for RevokePeer. Removing an absent peer succeeds.
+message PeerRemove {
+  string peer_id = 1;
+  uint64 generation = 2;
+}
+
 // CommandStatus is the outcome of a command.
 enum CommandStatus {
   COMMAND_STATUS_UNSPECIFIED = 0;
@@ -168,6 +271,8 @@ message CommandResult {
     ReconcileResult reconcile = 12;
     EnsureEngineResult ensure_engine = 13;
     ExportEngineKeyResult export_engine_key = 14;
+    // The durable receipt for a PeerSync ("peersync.v1").
+    SyncAck sync_ack = 15;
   }
 }
 
@@ -208,6 +313,26 @@ message AppliedPeer {
   uint64 generation = 2;
 }
 
+// SyncAck is the durable receipt for one PeerSync (ADR-0048): the Agent
+// sends it only after the PeerSync is stored on disk (fsync), before it
+// touches the engine. It says nothing about the engine; no installation
+// becomes active or revoked because of it.
+message SyncAck {
+  // The node (UUID), as in PeerSync.node_id.
+  string node_id = 1;
+  // The Agent's cursor after this PeerSync: to_revision of a stored delta
+  // or completed snapshot. Unchanged after SNAPSHOT_BEGIN, SNAPSHOT_CHUNK,
+  // REMOVE_ONLY and any message that was not applied (for a delta that
+  // does not continue the cursor: the actual cursor, with status
+  // FAILED_PRECONDITION).
+  uint64 durable_revision = 2;
+  // Snapshot modes: the snapshot this answers.
+  string snapshot_id = 3;
+  // Snapshot modes: how many chunks of snapshot_id are stored, counted
+  // from chunk 0 without a gap. A retried transfer resumes there.
+  uint32 chunks_stored = 4;
+}
+
 // Event is something the Agent observed.
 message Event {
   oneof event {
@@ -215,6 +340,15 @@ message Event {
     EngineRestarted engine_restarted = 2;
     PeerDrift peer_drift = 3;
     PeerUsage peer_usage = 4;
+    // Requires the capability "peersync.v1" (ADR-0048).
+    PeerApplyStatus peer_apply = 5;
+    // Requires the capability "peersync.v1" (ADR-0048).
+    SyncRequest sync_request = 6;
+    // Requires the capability "peersync.v1" (ADR-0048). The Agent's
+    // cursor: sent as the first message after the stream opens, after
+    // each snapshot commit, and every 60 s. The gateway takes the cursor
+    // only from this event, never from HeartbeatRequest.sync.
+    SyncStatus sync_status = 7;
   }
 }
 
@@ -270,6 +404,60 @@ message PeerUsageSample {
   uint64 sequence = 5;
   // When the Agent read the counters.
   google.protobuf.Timestamp observed_at = 6;
+}
+
+// PeerApplyOp is the operation a PeerApplyResult reports.
+enum PeerApplyOp {
+  PEER_APPLY_OP_UNSPECIFIED = 0;
+  PEER_APPLY_OP_UPSERT = 1;
+  PEER_APPLY_OP_REMOVE = 2;
+}
+
+// PeerApplyStatus reports engine outcomes (ADR-0048), at most 1000
+// results per message, for first applies and retries alike. Only these
+// results make an installation active or revoked. Results not yet
+// delivered are sent again after a reconnect; the Core applies them
+// idempotently and ignores results for peers not on the reporting node.
+message PeerApplyStatus {
+  // The node (UUID); must be the authenticated node.
+  string node_id = 1;
+  repeated PeerApplyResult results = 2;
+}
+
+// PeerApplyResult is the engine outcome for one peer at one generation,
+// taken from what the engine holds when read back, not from whether the
+// engine call returned success.
+message PeerApplyResult {
+  string peer_id = 1;
+  uint64 generation = 2;
+  PeerApplyOp op = 3;
+  // True when the engine holds the peer exactly as desired (UPSERT), or
+  // no longer holds it (REMOVE).
+  bool ok = 4;
+  // With ok false: true when the Agent retries by itself, false when it
+  // gave up and an operator must act.
+  bool retryable = 5;
+  // With ok false: a short code, e.g. "engine_unavailable", at most 64
+  // characters. Never key material.
+  string reason = 6;
+}
+
+// SyncRequestReason says why the Agent asks for a snapshot. A delta that
+// does not continue the cursor is not a reason: it is answered with
+// FAILED_PRECONDITION and the actual cursor (PeerSync.from_revision).
+enum SyncRequestReason {
+  SYNC_REQUEST_REASON_UNSPECIFIED = 0;
+  // A snapshot failed validation at SNAPSHOT_END; its chunks were
+  // discarded and the previous desired set stays in force.
+  SYNC_REQUEST_REASON_SNAPSHOT_INVALID = 1;
+  // The Agent's store was found corrupt.
+  SYNC_REQUEST_REASON_STORE_CORRUPT = 2;
+}
+
+// SyncRequest asks the Core for a full snapshot (ADR-0048). The Core
+// rate-limits these per node.
+message SyncRequest {
+  SyncRequestReason reason = 1;
 }
 
 message RegisterNodeRequest {
@@ -362,6 +550,44 @@ message HeartbeatRequest {
   // Agents before 0.1.3; the Core then shows them as unknown. Sent with
   // every heartbeat; the Core keeps the latest.
   HostInfo host_info = 10;
+  // The Agent's revision sync state (ADR-0048), for display and metrics
+  // only. Sent in every heartbeat with the capability "peersync.v1";
+  // unset by other Agents. The gateway never takes the sync cursor from
+  // here: it uses Event.sync_status on the Connect stream.
+  SyncStatus sync = 11;
+}
+
+// SyncStatus is the Agent's revision sync cursor and engine apply health
+// (ADR-0048). On every stream open the Core resumes from the cursor the
+// Agent reports in Event.sync_status, never from one it stored itself.
+message SyncStatus {
+  // The highest revision whose desired state the Agent has stored on
+  // disk, contiguous since its last snapshot. A receipt, not the engine's
+  // state. 0 when the store holds no sync state.
+  uint64 durable_revision = 1;
+  // The target revision of the last complete snapshot stored; 0 if none.
+  uint64 snapshot_revision = 2;
+  // Desired peers whose latest engine apply failed.
+  uint32 failed_peers = 3;
+  // Desired peers stored but not yet verified in the engine.
+  uint32 pending_peers = 4;
+  // The node the stored sync state belongs to (UUID). It must equal the
+  // authenticated node; any other value forces a snapshot.
+  string node_id = 5;
+  // Random UUID created together with the Agent's store; it changes only
+  // when the store is created anew. A changed store_id, or a
+  // durable_revision below the one the Core holds, forces a snapshot and
+  // an alert (a store restored from an old copy).
+  string store_id = 6;
+  // SHA-256 (32 bytes) of the desired set at durable_revision: one line
+  // "<peer_id> <generation>\n" per desired peer, sorted by peer_id (byte
+  // order of the lower-case UUID text), probe peers included, tombstoned
+  // and removed peers excluded
+  // (docs/grpc/agent-protocol.md#desired-set-digest). A mismatch forces a
+  // snapshot.
+  bytes desired_digest = 7;
+  // The number of desired peers in the digest (its lines).
+  uint32 desired_count = 8;
 }
 
 // HostInfo describes the node's host. Every string is at most 200

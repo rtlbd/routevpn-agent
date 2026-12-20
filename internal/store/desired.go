@@ -45,7 +45,9 @@ type Desired struct {
 	PublicKey  []byte   `json:"public_key"`
 	AllowedIPs []string `json:"allowed_ips"`
 	EngineID   string   `json:"engine_id"`
-	// NotAfter is reserved (always zero in phase 1).
+	// NotAfter is the peer's local expiry, set only by revision sync
+	// (PeerSync, ADR-0048); zero means no expiry. The Core leaves it unset
+	// until Phase 3.
 	NotAfter  time.Time `json:"not_after,omitzero"`
 	UpdatedAt time.Time `json:"updated_at"`
 }

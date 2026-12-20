@@ -22,6 +22,15 @@ package agent
 //     offset and that floor plus the time since it was seen.
 //   - Failed peers are retried with exponential backoff and full jitter,
 //     1 s to 5 min.
+//   - Revision sync (a sync cursor in the store; sync.go): agent.db may
+//     have been restored from a backup or reverted, and an old desired
+//     set must not overwrite what the engines hold. An engine that
+//     survived the Agent's restart (the instance ID recorded when it was
+//     last restored, and it holds peers) is not restored at all. Any
+//     other restore waits for the first sync contact, contactWait at
+//     most, and then runs as above, so a Core outage stays survivable.
+//     Without a sync cursor nothing changes; a mailbox peer command drops
+//     the cursor (leaveSync, sync.go) and releases a hold at once.
 
 import (
 	"context"
@@ -129,6 +138,12 @@ func (a *Agent) startLocal(ctx context.Context) error {
 	if err := a.loadClock(); err != nil {
 		return err
 	}
+	if a.proc.sync != nil {
+		// The store's identity for revision sync (created with the store).
+		if _, err := a.o.Store.EnsureStoreID(); err != nil {
+			return err
+		}
+	}
 	refusedAt, err := a.o.Store.RefusedAt()
 	if err != nil {
 		return err
@@ -161,13 +176,144 @@ func (a *Agent) startLocal(ctx context.Context) error {
 		a.log.Warn("engine not reachable at start; restored when it comes up", slog.String("engine", id))
 	}
 	ready := sortedKeys(a.instances)
+	if a.holdForContact(ctx, ready) {
+		return nil // restored by the watch loop after the first contact
+	}
 	if len(ready) > 0 {
-		for _, id := range a.restoreLocal(ctx, ready) {
+		failed := a.restoreLocal(ctx, ready)
+		for _, id := range failed {
 			delete(a.instances, id) // tried again by the watch loop
 			a.engineFailed(id)
 		}
+		a.rememberInstances(ready, failed)
 	}
 	return nil
+}
+
+// metaInstance prefixes the meta key of an engine's instance ID, recorded
+// after each restore of it.
+const metaInstance = "engine_instance/"
+
+// rememberInstances records the instance IDs of the engines ids that were
+// restored (those in failed were not).
+func (a *Agent) rememberInstances(ids, failed []string) {
+	for _, id := range ids {
+		if slices.Contains(failed, id) || a.instances[id] == "" {
+			continue
+		}
+		if err := a.o.Store.SetMeta(metaInstance+id, a.instances[id]); err != nil {
+			a.log.Warn("engine instance not recorded", slog.String("engine", id), slog.String("error", err.Error()))
+		}
+	}
+}
+
+// holdForContact decides a start's restore with a sync cursor. Engines
+// that survived the Agent's restart (same recorded instance, usable, and
+// holding peers) are left as they are. The others are not restored now:
+// a.holdUntil makes the watch loop wait for the first sync contact,
+// contactWait at most. It returns false, changing nothing, without a sync
+// cursor or on a refused node (restoreLocal then runs as before).
+func (a *Agent) holdForContact(ctx context.Context, ready []string) bool {
+	if a.proc.sync == nil || a.refusedNow() {
+		return false
+	}
+	c, _, err := a.o.Store.SyncCursor(a.proc.sync.nodeID)
+	if err != nil || c.DurableRevision == 0 {
+		return false
+	}
+	survived := a.survivors(ctx, ready)
+	for _, id := range ready {
+		if survived[id] {
+			a.log.Info("engine survived the Agent's restart; its peers are kept, not restored from agent.db", slog.String("engine", id))
+			continue
+		}
+		delete(a.instances, id) // restored by the watch loop when released
+	}
+	a.mu.Lock()
+	a.holdUntil = a.now().Add(contactWait)
+	a.mu.Unlock()
+	if len(survived) < len(ready) {
+		a.log.Info("engine restore waits for the first sync contact", slog.Duration("at_most", contactWait))
+	}
+	return true
+}
+
+// survivors returns the engines of ready that survived the Agent's
+// restart: the instance ID recorded at their last restore is the current
+// one, the engine is usable (it runs its key) and the engines hold at
+// least one peer. A key no peer names cannot be placed on an engine; it
+// counts for every surviving engine.
+func (a *Agent) survivors(ctx context.Context, ready []string) map[string]bool {
+	same := map[string]bool{}
+	for _, id := range ready {
+		rec, err := a.o.Store.Meta(metaInstance + id)
+		if err == nil && rec != "" && rec == a.instances[id] {
+			same[id] = true
+		}
+	}
+	if len(same) == 0 {
+		return nil
+	}
+	view, err := a.o.Engine.Inspect(ctx)
+	if err != nil || view == nil || view.Fatal != "" {
+		return nil
+	}
+	managed, owners, err := a.o.Engine.Clients(ctx)
+	if err != nil {
+		return nil
+	}
+	held := map[int]bool{} // inbound IDs with a named peer
+	for _, c := range managed {
+		for _, in := range c.InboundIDs {
+			held[in] = true
+		}
+	}
+	unnamed := false
+	for _, email := range owners {
+		unnamed = unnamed || email == ""
+	}
+	out := map[string]bool{}
+	for id := range same {
+		if info := view.Engines[id]; info != nil && (held[info.InboundID] || unnamed) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// restoreHeld reports whether restores and sync work still wait for the
+// first sync contact; the first call after the contact, after leaving
+// revision sync (leaveSync), or after contactWait, releases the hold.
+func (a *Agent) restoreHeld() bool {
+	a.mu.Lock()
+	until := a.holdUntil
+	a.mu.Unlock()
+	if until.IsZero() {
+		return false
+	}
+	contact, left := false, false
+	if a.proc.sync != nil {
+		contact, left = a.proc.sync.contacted()
+	}
+	if !contact && !left && a.now().Before(until) {
+		return true
+	}
+	a.mu.Lock()
+	release := a.holdUntil.Equal(until)
+	if release {
+		a.holdUntil = time.Time{}
+	}
+	a.mu.Unlock()
+	switch {
+	case !release:
+	case left:
+		a.log.Info("revision sync left (a mailbox peer command); restoring the engines that need it from agent.db")
+	case contact:
+		a.log.Info("first sync contact; restoring the engines that need it from agent.db")
+	default:
+		a.log.Warn("no sync contact within the wait; restoring the engines from agent.db as it is", slog.Duration("waited", contactWait))
+	}
+	return false
 }
 
 // engineFailed schedules the next restore of an engine.
@@ -211,7 +357,7 @@ func (a *Agent) watchEngines(ctx context.Context) {
 		changed = append(changed, e.ID)
 		insts[e.ID] = inst
 	}
-	if len(changed) == 0 {
+	if len(changed) == 0 || a.restoreHeld() {
 		return
 	}
 	a.log.Info("engine (re)started; restoring its settings and peers", slog.Any("engines", changed))
@@ -224,6 +370,7 @@ func (a *Agent) watchEngines(ctx context.Context) {
 		delete(a.engineRetry, id)
 		a.instances[id] = insts[id]
 	}
+	a.rememberInstances(changed, failed)
 	a.refreshView(ctx)
 }
 
@@ -389,6 +536,7 @@ func (p *processor) recordRestore(out *engine.Outcome, desired, mine []engine.Pe
 	if complete {
 		scope = desired
 	}
+	p.syncRestored(out, scope)
 	for _, d := range scope {
 		if gen, ok := out.Applied[d.ID]; ok && gen == d.Generation {
 			p.retryDone(d.ID)

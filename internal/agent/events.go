@@ -139,12 +139,38 @@ func (a *Agent) driftLoop(ctx context.Context, _ *gateway.Conn) {
 }
 
 // reportDrift asks the Core to reconcile the peers that drifted, if any.
+// A node with a sync cursor reconciles itself instead (sync.go): there, a
+// public key in the engine that no peer names is drift too (the Core's
+// ADR-0048 decision 2). Such a key has no peer ID, so it is never in
+// PeerDrift, and it is never logged.
 func (a *Agent) reportDrift(ctx context.Context) {
-	ids, err := a.Drift(ctx)
-	if err != nil || len(ids) == 0 {
+	ids, unowned, err := a.drift(ctx)
+	if err != nil {
 		return
 	}
-	a.log.Info("peers drifted from the applied state; asking the Core to reconcile", slog.Int("peers", len(ids)))
+	s := a.proc.sync
+	if s != nil && !s.synced() {
+		s = nil // never joined, or left: the Core reconciles it (mailbox)
+	}
+	if s == nil {
+		unowned = 0 // the Core's Reconcile removes it
+	}
+	if unowned > 0 {
+		a.log.Info("the engine holds public keys no peer names; reconciling with the stored desired set",
+			slog.Int("keys", unowned))
+	}
+	if len(ids) > 0 {
+		a.log.Info("peers drifted from the applied state; asking the Core to reconcile", slog.Int("peers", len(ids)))
+	}
+	if s != nil && len(ids)+unowned > 0 {
+		// A sync node is not reconciled by the Core: it reconciles its
+		// engines with the stored desired set itself (sync.go). PeerDrift
+		// is still sent (the Core ignores it there).
+		s.kickReconcile()
+	}
+	if len(ids) == 0 {
+		return
+	}
 	if len(ids) > maxBatch {
 		ids = ids[:maxBatch]
 	}
@@ -156,37 +182,48 @@ func (a *Agent) reportDrift(ctx context.Context) {
 // applied but missing, on another engine, or disabled or limited by hand;
 // and managed clients the Agent never applied.
 func (a *Agent) Drift(ctx context.Context) ([]string, error) {
+	ids, _, err := a.drift(ctx)
+	return ids, err
+}
+
+// drift is Drift, and also counts the public keys in the engine that no
+// peer names (Clients' owner ""; only the awg engine has such keys).
+func (a *Agent) drift(ctx context.Context) (ids []string, unowned int, err error) {
 	v, err := a.currentView()
 	if !usable(v, err) {
-		return nil, err
+		return nil, 0, err
 	}
-	managed, _, err := a.o.Engine.Clients(ctx)
+	managed, owners, err := a.o.Engine.Clients(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	applied, err := a.o.Store.AllApplied()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	for _, owner := range owners {
+		if owner == "" {
+			unowned++
+		}
 	}
 	inboundEngine := map[int]string{}
 	for _, e := range v.Engines {
 		inboundEngine[e.InboundID] = e.ID
 	}
-	var out []string
 	for id, ap := range applied {
 		c := managed[id]
 		if _, known := v.Engines[ap.Engine]; !known {
 			continue // its engine is left out: nothing to compare against
 		}
 		if c == nil || len(c.InboundIDs) != 1 || inboundEngine[c.InboundIDs[0]] != ap.Engine || !c.Enable || !c.Unlimited || c.Extras {
-			out = append(out, id)
+			ids = append(ids, id)
 		}
 	}
 	for id := range managed {
 		if _, ok := applied[id]; !ok {
-			out = append(out, id)
+			ids = append(ids, id)
 		}
 	}
-	sort.Strings(out)
-	return out, nil
+	sort.Strings(ids)
+	return ids, unowned, nil
 }
