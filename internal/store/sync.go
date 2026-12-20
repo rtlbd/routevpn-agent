@@ -1682,8 +1682,8 @@ func Digest(gens map[string]uint64) [32]byte {
 	return out
 }
 
-// digestCache is the desired-set digest as of a count of digest writes
-// (Store.digestWrites).
+// digestCache is the desired-set digest as of a count of begun digest
+// writes (Store.digestBegun).
 type digestCache struct {
 	valid  bool
 	writes uint64
@@ -1711,7 +1711,10 @@ func (s *Store) keepDigest(d digestCache) {
 }
 
 // invalidateDigest drops the cached digest (tests and benchmarks).
-func (s *Store) invalidateDigest() { s.digestWrites.Add(1) }
+func (s *Store) invalidateDigest() {
+	s.digestBegun.Add(1)
+	s.digestDone.Add(1)
+}
 
 // SyncStatus reads the cursor of nodeID, the counts of failed and pending
 // desired peers, the store's identity and the digest of the desired set:
@@ -1722,14 +1725,35 @@ func (s *Store) invalidateDigest() { s.digestWrites.Add(1) }
 // The digest and the desired count are cached until a write that may
 // change them (Store.update): a fleet node's 65,000 records are read
 // again only after such a write, not for every status, heartbeat or
-// write of usage, outcomes or reported marks. The count of digest writes
-// is read before the transaction and bumped after every commit, so a
-// digest is never cached under a count newer than what it read.
+// write of usage, outcomes or reported marks.
+//
+// The cache is used and filled only when the read transaction is known
+// to see exactly the state after the first N digest writes, N being the
+// cache key: digestDone (loaded first) equals digestBegun, so no such
+// write was in flight, and digestBegun is still N once the transaction
+// has started, so none committed since. Otherwise (a write in flight)
+// the digest is recomputed and not kept. A status between a write's
+// commit and its end therefore never reports the old digest at the new
+// revision.
 func (s *Store) SyncStatus(nodeID string) (SyncStatus, error) {
 	var st SyncStatus
-	writes := s.digestWrites.Load()
-	dc, hit := s.cachedDigest(writes)
+	done := s.digestDone.Load()
+	writes := s.digestBegun.Load()
+	quiet := done == writes
+	var dc digestCache
+	hit := false
+	if quiet {
+		dc, hit = s.cachedDigest(writes)
+	}
+	if s.testBeforeStatusRead != nil {
+		s.testBeforeStatusRead()
+	}
+	stable := false
 	err := s.db.View(func(tx *bolt.Tx) error {
+		// The snapshot is fixed: every digest write it sees counted
+		// itself in digestBegun before its commit.
+		stable = quiet && s.digestBegun.Load() == writes
+		hit = hit && stable
 		st.TxID = tx.ID()
 		c, corrupt := readCursor(tx, nodeID)
 		st.DurableRevision, st.SnapshotRevision, st.Corrupt = c.DurableRevision, c.SnapshotRevision, corrupt
@@ -1816,7 +1840,7 @@ func (s *Store) SyncStatus(nodeID string) (SyncStatus, error) {
 		st.Corrupt = st.Corrupt || dc.corrupt
 		return nil
 	})
-	if err == nil && !hit {
+	if err == nil && !hit && stable {
 		s.keepDigest(dc)
 	}
 	return st, err

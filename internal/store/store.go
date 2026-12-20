@@ -68,23 +68,37 @@ type EngineSettings struct {
 type Store struct {
 	db *bolt.DB
 
-	// digestWrites counts the committed writes that may change the
-	// desired-set digest (every update); the digest is cached by it
-	// (SyncStatus, sync.go).
-	digestWrites atomic.Uint64
-	dmu          sync.Mutex
-	digest       digestCache
+	// digestBegun and digestDone count the writes that may change the
+	// desired-set digest (every update): digestBegun is bumped before
+	// such a write commits, digestDone after it returned. While they
+	// differ a write is in flight. The digest is cached by digestBegun,
+	// and only by a status that saw them equal and digestBegun unchanged
+	// once its read transaction had started (SyncStatus, sync.go).
+	digestBegun atomic.Uint64
+	digestDone  atomic.Uint64
+	dmu         sync.Mutex
+	digest      digestCache
+
+	// Test hooks (nil outside tests).
+	testAfterCommit      func()
+	testBeforeStatusRead func()
 }
 
 // update runs fn in one read-write transaction (fsynced on commit) and
-// then invalidates the cached desired-set digest. Every write of this
-// package goes through update, updateIfChanged, or updateKeepsDigest when
-// it can never change the digest (TestEveryWriteInvalidatesOrIsListed).
+// invalidates the cached desired-set digest. Every write of this package
+// goes through update, updateIfChanged, or updateKeepsDigest when it can
+// never change the digest (TestEveryWriteInvalidatesOrIsListed).
 func (s *Store) update(fn func(*bolt.Tx) error) error {
+	// Before the commit: a status whose read transaction sees it also
+	// sees the count change. After it returned (deferred, so a panic
+	// cannot leave the write in flight): until then no status uses or
+	// fills the cache.
+	s.digestBegun.Add(1)
+	defer s.digestDone.Add(1)
 	err := s.db.Update(fn)
-	// After the commit: a status read that started before it saw an older
-	// count, so it never caches what it read under the new one.
-	s.digestWrites.Add(1)
+	if s.testAfterCommit != nil {
+		s.testAfterCommit()
+	}
 	return err
 }
 
@@ -92,14 +106,23 @@ func (s *Store) update(fn func(*bolt.Tx) error) error {
 // only sometimes and know when (they run often, mostly deleting nothing):
 // the digest is invalidated when fn reports a change, or fails.
 func (s *Store) updateIfChanged(fn func(*bolt.Tx) (bool, error)) error {
-	changed := false
+	began := false
+	defer func() {
+		if began {
+			s.digestDone.Add(1)
+		}
+	}()
 	err := s.db.Update(func(tx *bolt.Tx) error {
-		var err error
-		changed, err = fn(tx)
+		changed, err := fn(tx)
+		if changed || err != nil {
+			began = true
+			s.digestBegun.Add(1) // inside the transaction: before its commit
+		}
 		return err
 	})
-	if changed || err != nil {
-		s.digestWrites.Add(1)
+	if err != nil && !began {
+		began = true // the commit failed: invalidate (cautious)
+		s.digestBegun.Add(1)
 	}
 	return err
 }

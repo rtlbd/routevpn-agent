@@ -4,6 +4,7 @@ package store
 // the cached desired-set digest and the expiry index (A4).
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -344,6 +346,161 @@ func TestDigestCacheIsUsed(t *testing.T) {
 	if fresh, _ := s.SyncStatus(node); fresh.DesiredCount != 0 {
 		t.Fatalf("recomputed %+v", fresh)
 	}
+}
+
+// freshStatus is the status recomputed without the cache.
+func freshStatus(t *testing.T, s *Store) SyncStatus {
+	t.Helper()
+	s.invalidateDigest()
+	st, err := s.SyncStatus(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.TxID = 0
+	return st
+}
+
+// wantStatusOfItsRevision checks that a status taken while a write was
+// in flight reports the digest of the state it read: never an old
+// digest at the new revision (the Core would see a false
+// digest_mismatch and send a full snapshot).
+func wantStatusOfItsRevision(t *testing.T, got SyncStatus, before, after SyncStatus) {
+	t.Helper()
+	got.TxID = 0
+	switch got.DurableRevision {
+	case after.DurableRevision:
+		if got != after {
+			t.Fatalf("status at revision %d: %+v, want %+v", got.DurableRevision, got, after)
+		}
+	case before.DurableRevision:
+		if got != before {
+			t.Fatalf("status at revision %d: %+v, want %+v", got.DurableRevision, got, before)
+		}
+	default:
+		t.Fatalf("status at revision %d, want %d or %d", got.DurableRevision, before.DurableRevision, after.DurableRevision)
+	}
+}
+
+// A status read between a digest write's commit and the end of its
+// update sees the new revision, so it must not be served from the
+// digest cached before the write.
+func TestDigestCacheStatusBetweenCommitAndBump(t *testing.T) {
+	s := newTestStore(t)
+	mustDelta(t, s, 0, 1, []SyncUpsert{up(pA, 1, 1)}, nil)
+	before := freshStatus(t, s) // fills the cache
+	var during SyncStatus
+	var duringErr error
+	s.testAfterCommit = func() {
+		s.testAfterCommit = nil
+		during, duringErr = s.SyncStatus(node)
+	}
+	mustDelta(t, s, 1, 2, []SyncUpsert{up(pB, 1, 2)}, nil)
+	if duringErr != nil {
+		t.Fatal(duringErr)
+	}
+	if during.DurableRevision != 2 {
+		t.Fatalf("the hook did not run between commit and bump: %+v", during)
+	}
+	after := freshStatus(t, s)
+	wantStatusOfItsRevision(t, during, before, after)
+	// Nothing read during the write was cached under a count it does not
+	// belong to.
+	wantCachedStatusExact(t, s, "a status during the write")
+}
+
+// A status whose read transaction starts after a whole digest write that
+// committed once it had loaded the count must not use the digest cached
+// before that write either.
+func TestDigestCacheWriteBetweenCountAndRead(t *testing.T) {
+	s := newTestStore(t)
+	mustDelta(t, s, 0, 1, []SyncUpsert{up(pA, 1, 1)}, nil)
+	before := freshStatus(t, s) // fills the cache
+	s.testBeforeStatusRead = func() {
+		s.testBeforeStatusRead = nil
+		mustDelta(t, s, 1, 2, []SyncUpsert{up(pB, 1, 2)}, nil)
+	}
+	during, err := s.SyncStatus(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if during.DurableRevision != 2 {
+		t.Fatalf("the hook did not write between count and read: %+v", during)
+	}
+	after := freshStatus(t, s)
+	wantStatusOfItsRevision(t, during, before, after)
+	wantCachedStatusExact(t, s, "a write during the status")
+}
+
+// A status read while a digest write is counted but not yet committed
+// sees the old state: it must not cache that under the write's count,
+// or every status after the commit would report the old digest.
+func TestDigestCacheStatusDuringUncommittedWrite(t *testing.T) {
+	s := newTestStore(t)
+	mustDelta(t, s, 0, 1, []SyncUpsert{up(pA, 1, 1)}, nil)
+	before := freshStatus(t, s) // fills the cache
+	var during SyncStatus
+	err := s.update(func(tx *bolt.Tx) error {
+		var err error
+		if during, err = s.SyncStatus(node); err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketPeerState).Delete([]byte(pA)); err != nil {
+			return err
+		}
+		return tx.Bucket(bucketDesired).Delete([]byte(pA))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	during.TxID = 0
+	if during != before {
+		t.Fatalf("status before the commit %+v, want %+v", during, before)
+	}
+	wantCachedStatusExact(t, s, "a status before the commit")
+}
+
+// Statuses read concurrently with digest writes always report the digest
+// of their revision: delta r adds the r-th peer, so a status at revision
+// r has r desired peers.
+func TestDigestCacheConcurrentStatuses(t *testing.T) {
+	s := newTestStore(t)
+	const writes = 150
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				st, err := s.SyncStatus(node)
+				if err == nil && uint64(st.DesiredCount) != st.DurableRevision {
+					err = fmt.Errorf("status at revision %d has %d desired peers", st.DurableRevision, st.DesiredCount)
+				}
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	for i := range writes {
+		if _, err := s.ApplyDelta(node, uint64(i), uint64(i+1),
+			[]SyncUpsert{{ID: fleetID(i), Generation: 1, Desired: fleetRec(i, time.Time{})}}, nil, now0); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	close(stop)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	wantCachedStatusExact(t, s, "concurrent statuses")
 }
 
 // keepsDigest lists the only writes allowed to keep the cached digest,
