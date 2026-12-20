@@ -20,7 +20,16 @@
 #                         AmneziaWG engine (Phase 1): the engine image of
 #                         test/awg/engine-image.sh with deploy/'s helper, the
 #                         Agent installed in it as under systemd (main_awg in
-#                         run.py)
+#                         run.py); awg2: two awg nodes in two regions on the
+#                         Core's revision sync path (ADR-0048 Phase 2,
+#                         two_nodes.py), with the same engine image and binary;
+#                         its Core stack needs NODE_SYNC_ENABLED=true and
+#                         NODE_PROBE_URL exported when it is started
+#                         (docs/testing.md); awg runs with NODE_SYNC_ENABLED off
+#   E2E_BURST_DEVICES     awg2: devices in the burst (default 1000)
+#   E2E_API_RATE          awg2: requests a second to the Core API (default 15)
+#   E2E_SYNC_ROLLBACK=1   awg2: also turn NODE_SYNC_ENABLED off (recreates the
+#                         Core's nodegw) and check the mailbox path, then on
 set -eu
 cd "$(dirname "$0")/../.."
 CORE_DIR=$(cd "${CORE_DIR:-../routevpn-core}" && pwd)
@@ -55,14 +64,18 @@ case "$E2E_ENGINE" in
     XUI_IMAGE=$(test/xui/image.sh)
     export XUI_IMAGE
     ;;
-  awg)
+  awg|awg2)
     # The node: the engine image, the deploy/ files and this Agent binary.
     ENGINE_IMAGE=$(test/awg/engine-image.sh)
     AGENT_BIN="$work/image/routevpn-agent-linux-$arch"
     export ENGINE_IMAGE AGENT_BIN
     ;;
-  *) echo "test-e2e: E2E_ENGINE must be xui or awg" >&2; exit 2 ;;
+  *) echo "test-e2e: E2E_ENGINE must be xui, awg or awg2" >&2; exit 2 ;;
 esac
 AWG_IMAGE="${AWG_IMAGE:-$(test/awg/image.sh)}"
 export E2E_ENGINE AWG_IMAGE AGENT_IMAGE E2E_WORK="$work/run"
-python3 -I test/e2e/run.py
+if [ "$E2E_ENGINE" = awg2 ]; then
+  python3 -I test/e2e/two_nodes.py
+else
+  python3 -I test/e2e/run.py
+fi
