@@ -721,8 +721,12 @@ func (g *gate) test8(t *testing.T, ap applier) {
 	case <-started:
 	case <-done:
 	}
-	g.clientUp(t, g.c.ClientB) // an existing peer's new handshake, during the change
+	// Taken before the client starts: its first initiation goes out at once
+	// (persistent keepalive) and the handshake can complete in under a
+	// millisecond, before clientUp returns. A later timestamp would miss it,
+	// and the next handshake comes only minutes later.
 	trig := time.Now()
+	g.clientUp(t, g.c.ClientB) // an existing peer's new handshake, during the change
 	<-done
 	if !applied {
 		t.FailNow()
