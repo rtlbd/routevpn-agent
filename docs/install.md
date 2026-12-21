@@ -88,11 +88,34 @@ Create the node and get an enrolment token (admin API with a superadmin's
    public host and VPN port (the AmneziaWG inbound's port).
 2. `PUT /api/v1/admin/nodes/{id}/engines/default/ip-pools/ipv4` with the
    inbound's IPv4 subnet (and `.../ipv6` for a dual-stack inbound). The
-   pools must be the inbound's subnets exactly.
+   pools must be the inbound's subnets exactly. A 3x-ui node's subnets must
+   not overlap the Core's fleet ranges: `10.200.0.0/16`, and its IPv6
+   fleet range when `VPN_FLEET_IPV6_CIDR` is set (the Core refuses it with
+   `422`).
 3. `POST /api/v1/admin/nodes/{id}/enrolment-token`. The token is shown once
    and works once, for a limited time.
 4. After the Agent is running and the node is healthy:
    `POST /api/v1/admin/nodes/{id}/enable`.
+
+**AmneziaWG nodes without 3x-ui** ([below](#amneziawg-nodes-without-3x-ui-phase-1))
+use another order, because their subnets lie inside the fleet range
+`10.200.0.0/16`. The Core accepts a pool there only for a node whose
+heartbeat has reported the `awg` engine backend; until the node's first
+heartbeat, step 2 is `422 validation_failed` on `cidr`. So:
+
+1. create the node (step 1 above);
+2. get the enrolment token (step 3) and install the node with
+   `install.sh --engine awg`, which enrols it and starts the Agent;
+3. wait until `GET /api/v1/admin/nodes/{id}` shows
+   `system.engine_backend: "awg"` (the first heartbeat, seconds after the
+   Agent starts);
+4. set the pool (step 2) to the engine's `IPV4_SUBNET` exactly;
+5. once the node is healthy (and its engine `in_sync` in the Core's engine
+   settings), enable it (step 4).
+
+The Agent needs no pool to report, to become healthy or to take the Core's
+engine settings; the Core places no peer on the node until its pool equals
+the engine's subnet. A fleet node (below) gets no pool at all.
 
 You also need the Core's root CA certificate (`secrets/pki/root/root.crt` on
 the Core host). It is public; it is how the Agent knows it talks to *your*
@@ -181,9 +204,10 @@ needs `--reconfigure`.
 the inbound the Core expects:
 
 - `CIDR` must follow the Core's pool rules: an IPv4 network address, /16 to
-  /29, inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10;
-  `PORT` is 1–65535. Create the Core's pool for the engine with exactly
-  this subnet.
+  /29, inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10,
+  and not overlapping the Core's fleet range 10.200.0.0/16 (the Core
+  refuses such a pool for a 3x-ui node); `PORT` is 1–65535. Create the
+  Core's pool for the engine with exactly this subnet.
 - If this panel already has an AmneziaWG inbound on `PORT` with exactly
   `CIDR`, it says so and changes nothing. If another inbound uses `PORT`,
   an AmneziaWG inbound's subnet overlaps `CIDR`, or another program holds
@@ -271,6 +295,22 @@ sudo ./install.sh --engine awg --core core.example.com:9443 --ca-file root.crt \
 Several engines: repeat `--awg` and name them for the Core with
 `--engines default=rvawg0,alt=rvawg1`. With one engine its ID is
 `default`. `--uplink` defaults to the interface of the IPv4 default route.
+
+On the Core, set each engine's pool only after the node's first heartbeat
+([section 1](#1-on-the-core-the-operator)).
+
+**A fleet node** (the Core's ADR-0048 Phase 3) has exactly one engine,
+named `default`, whose subnet is the whole fleet range and which has no
+IPv6: `--awg rvawg0:PORT:10.200.0.0/16`. Its Agent then advertises
+`fleet_address.v1` ([architecture.md](architecture.md#fleet-nodes-fleet_addressv1)).
+Give it no IP pool: the Core refuses one once the node reports that
+capability, and the node's probe peer takes the fleet probe address
+`10.200.255.254`. Enable the node, then opt it in with
+`PUT /api/v1/admin/nodes/{id}/fleet` and `{"enabled": true}` (the Agent
+cannot do that itself); `fleet.reason` in the admin node view says why a
+node is not eligible. The Core installs nothing on it until it has been in
+revision sync for 10 minutes without a break, and only while its
+`VPN_FLEET_MODE` is not `off`.
 The 3x-ui options (`--install-xui`, `--secure-panel`, `--inbound`,
 `--open-firewall`, `--panel-*`) are refused with `--engine awg`.
 

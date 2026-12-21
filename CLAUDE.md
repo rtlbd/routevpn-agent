@@ -173,5 +173,7 @@ no `replace_peers`), is a **hard gate**: it must prove on the pinned build
 that peer changes do not disturb other sessions before anything depends on
 it. Phase 1 is implemented (`internal/engine/awg`, `ENGINE_BACKEND=awg`).
 Phase 2 revision sync (`peersync.v1`, awg only: `internal/agent/sync.go`,
-`internal/store/sync.go`, `docs/architecture.md`) is being added; later
-phases are not implemented.
+`internal/store/sync.go`, `docs/architecture.md`) and the Phase 3 fleet
+node (`fleet_address.v1`: `fleetNode` in `internal/agent/agent.go`,
+`docs/architecture.md#fleet-nodes-fleet_addressv1`; end to end:
+`E2E_FLEET=1` in `docs/testing.md`) are implemented; later phases are not.

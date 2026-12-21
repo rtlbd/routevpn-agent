@@ -607,9 +607,19 @@ upsert) is engine work as before. `TestRenewalDoesNotTouchTheEngine`
 cursor) wrap the engine and count every call: a renewal makes none
 (without the rule it made two: `Inspect` and `Apply`). A renewal never
 brings back a removed peer: the tombstone check comes first, so a
-renewal at or below a removal's generation is ignored like any upsert. The real engine is not involved, so
-there is no real-engine test of this path; the end-to-end renewal without
-a reset is the Phase 3 fleet scenario (A6, not yet written).
+renewal at or below a removal's generation is ignored like any upsert. The real engine is not involved in
+those unit tests. The end-to-end fleet scenario (A6) is `E2E_FLEET=1` in
+`test/e2e/two_nodes.py` ([testing.md](testing.md#e2e_engineawg2), step
+10): two real Agents on fleet nodes against the real Core, a device
+installed on both with one address, a region switch, a renewal that
+reaches both nodes (generation + 1 and applied on both; the new
+`not_after` checked in the Core's database, not in the Agent's store) while
+the key and its address stay in both real engines at every read (about
+every 0.1 s), revocations within 15 s on both engines, and an opt-out
+(`node_drained`) on one node only. It does not prove that a client's
+session survives a renewal: that leg has no AmneziaWG client, so no
+handshake or traffic is observed across it, and it does not reach a
+peer's `not_after` (local expiry is covered by unit tests only).
 
 **Priority removes ahead of deltas.** The Core sends a priority remove
 that lies beyond the next delta as `REMOVE_ONLY` first. It is accepted at

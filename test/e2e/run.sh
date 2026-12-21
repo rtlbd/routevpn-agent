@@ -30,6 +30,10 @@
 #   E2E_API_RATE          awg2: requests a second to the Core API (default 15)
 #   E2E_SYNC_ROLLBACK=1   awg2: also turn NODE_SYNC_ENABLED off (recreates the
 #                         Core's nodegw) and check the mailbox path, then on
+#   E2E_FLEET=1           awg2: also two fleet nodes (ADR-0048 Phase 3) and
+#                         a device installed on both; the Core stack needs
+#                         VPN_FLEET_MODE=all exported when it is started, and
+#                         the leg waits for the Core's 10-minute sync hold
 set -eu
 cd "$(dirname "$0")/../.."
 CORE_DIR=$(cd "${CORE_DIR:-../routevpn-core}" && pwd)
