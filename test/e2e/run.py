@@ -1087,7 +1087,7 @@ def main_awg():
     st = engine_state()
     check(st["private_hex"] is None and not st["peers"], "a new engine: no key and no peer until the Agent sets it up")
 
-    step("Core: superadmin, engine settings, node, IP pool, enrolment token")
+    step("Core: superadmin, engine settings, node, enrolment token")
     admin = admin_session()
     # The engine starts without a key and without settings; the Core's
     # settings are what it runs (ADR-0035). The test saves its own first, so
@@ -1099,7 +1099,10 @@ def main_awg():
     node_id = api("POST", "/api/v1/admin/nodes", admin, {"name": "agent-awg-" + region, "country_code": "SG", "city": "Singapore",
                   "region_code": region, "public_host": NODE_IP, "vpn_port": AWG_PORT, "max_peers": 100,
                   "bandwidth_mbps": 1000})["id"]
-    api("PUT", f"/api/v1/admin/nodes/{node_id}/engines/default/ip-pools/ipv4", admin, {"cidr": AWG_V4})
+    # No IP pool yet: AWG_V4 lies in the IPv4 fleet range 10.200.0.0/16, and
+    # the Core accepts a pool there only for a node whose heartbeat reports
+    # the awg engine backend (its ipam checkFleetPoolPrefix; a 422 on
+    # "cidr" before). The pool follows the node's first heartbeat below.
     token = api("POST", f"/api/v1/admin/nodes/{node_id}/enrolment-token", admin)["token"]
 
     step("Agent (ENGINE_BACKEND=awg): check, enrol, run")
@@ -1137,6 +1140,17 @@ def main_awg():
     check(again.returncode != 0 and "already enrolled" in again.stderr, "a second enrolment is refused without --force")
     sh("docker", "rm", "-f", AGENT, check_rc=False)
     sh("docker", "run", "-d", "--name", AGENT, *agent_args, "run", "--config", "/etc/routevpn-agent/agent.conf")
+
+    # The pool once the Core has the node's engine backend (system.engine_backend,
+    # written by every heartbeat): the Agent needs no pool to report or to
+    # become healthy, and the Core places peers only once the pool equals
+    # the engine's subnet.
+    def reports_awg():
+        return (api("GET", f"/api/v1/admin/nodes/{node_id}", admin).get("system") or {}).get("engine_backend") == "awg"
+    wait("the node's first heartbeat to report the awg engine backend", reports_awg, 60)
+    check(True, "the node's heartbeat reports engine_backend awg")
+    api("PUT", f"/api/v1/admin/nodes/{node_id}/engines/default/ip-pools/ipv4", admin, {"cidr": AWG_V4})
+    check(True, f"the Core accepts the IP pool {AWG_V4} (inside the fleet range) after that heartbeat")
 
     def healthy():
         n = api("GET", f"/api/v1/admin/nodes/{node_id}", admin)

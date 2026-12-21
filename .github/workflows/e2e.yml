@@ -8,8 +8,10 @@
 # nodes in two regions against one Core on the revision sync path, the 15 s
 # revocation objective, a 1,000-device burst and the probe peers through
 # deltas, an Agent restart, a restored and a deleted agent.db:
-# test/e2e/two_nodes.py). Each leg is its own check: "End-to-end with the
-# Core (xui)", "(awg)" and "(awg2)".
+# test/e2e/two_nodes.py; with E2E_FLEET=1 also ADR-0048 Phase 3: two fleet
+# nodes, a device installed on both, a region switch, a renewal and
+# revocations on both engines). Each leg is its own check: "End-to-end with
+# the Core (xui)", "(awg)" and "(awg2)".
 #
 # The awg2 leg can pass only once routevpn-core's main has the node
 # gateway's revision sync (ADR-0048 task 2.4) and this repository's Agent
@@ -64,7 +66,8 @@ jobs:
             net: "10.250.0"
           - engine: awg
             net: "10.250.1"
-          # Its own /24 (nodes .10 and .11); no far network.
+          # Its own /24 (nodes .10 and .11, fleet nodes .12 and .13); no far
+          # network.
           - engine: awg2
             net: "10.250.2"
     env:
@@ -101,6 +104,14 @@ jobs:
       # nodes go back to the mailbox and a revoke still removes the key,
       # then turn it on again (about two minutes).
       E2E_SYNC_ROLLBACK: ${{ matrix.engine == 'awg2' && '1' || '' }}
+      # The Core's fleet rollout switch (ADR-0048 Phase 3), read by its api
+      # and worker; Compose takes it from here (default off). awg2: all, and
+      # E2E_FLEET=1 runs the fleet leg (two more nodes on 10.200.0.0/16; it
+      # waits for the Core's 10-minute sync hold, mostly while nodes a and b
+      # are tested), which two_nodes.py checks against both services. The
+      # other legs: off, as before.
+      VPN_FLEET_MODE: ${{ matrix.engine == 'awg2' && 'all' || 'off' }}
+      E2E_FLEET: ${{ matrix.engine == 'awg2' && '1' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -138,7 +149,7 @@ jobs:
         run: |
           docker logs "$E2E_PREFIX-agent" 2>&1 | tail -n 200 || true
           docker logs "$E2E_PREFIX-node" 2>&1 | tail -n 60 || true
-          for x in a b; do
+          for x in a b c d; do
             docker logs "$E2E_PREFIX-$x-agent" 2>&1 | tail -n 200 || true
             docker logs "$E2E_PREFIX-$x-node" 2>&1 | tail -n 60 || true
           done
@@ -146,9 +157,13 @@ jobs:
       - name: Tear down
         if: always()
         run: |
-          # awg2 (two_nodes.py): <prefix>-{a,b}-{agent,node} and their volumes.
-          for c in agent client awg awg2 sink node a-agent a-node b-agent b-node; do docker rm -f "$E2E_PREFIX-$c" >/dev/null 2>&1 || true; done
+          # awg2 (two_nodes.py): <prefix>-{a,b,c,d}-{agent,node} and their volumes.
+          for c in agent client awg awg2 sink node a-agent a-node b-agent b-node c-agent c-node d-agent d-node; do
+            docker rm -f "$E2E_PREFIX-$c" >/dev/null 2>&1 || true
+          done
           for n in tun far; do docker network rm "$E2E_PREFIX-$n" >/dev/null 2>&1 || true; done
-          for v in etc state sock a-etc a-state a-sock b-etc b-state b-sock; do docker volume rm -f "$E2E_PREFIX-$v" >/dev/null 2>&1 || true; done
+          for v in etc state sock a-etc a-state a-sock b-etc b-state b-sock c-etc c-state c-sock d-etc d-state d-sock; do
+            docker volume rm -f "$E2E_PREFIX-$v" >/dev/null 2>&1 || true
+          done
           (cd core && docker compose down -v) || true
           docker rmi "$ROUTEVPN_IMAGE" >/dev/null 2>&1 || true

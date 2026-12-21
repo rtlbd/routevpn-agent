@@ -8,7 +8,7 @@
 | `make test-awg` | the Phase 1 gate on the pinned amneziawg-go: the engine's UAPI semantics, peer changes under traffic, partial failure, crash, scale and the node's network baseline, in containers (`test/awg/run.sh`, [below](#amneziawg-engine-gate)); and `internal/engine/awg`'s integration tests against the real engine when that package is in the tree | Docker (containers with `NET_ADMIN` and `/dev/net/tun`), Go, Git and network access to fetch the engine's source; the Debian archive for the image (or `ENGINE_BASE_IMAGE=`) |
 | `make engine-repro vuln-engine` | amneziawg-go for amd64 and arm64 built twice (another path, an empty build cache) and compared, checked against `deploy/engine.lock`, then `govulncheck -mode=binary` on both | Go, Git, network access |
 | `E2E_ENGINE=awg make test-e2e` | the end-to-end test on an AmneziaWG node ([below](#e2e_engineawg)) | as `make test-e2e`, plus what `make test-awg` needs |
-| `E2E_ENGINE=awg2 make test-e2e` | two AmneziaWG nodes on the Core's revision sync: the 15 s revocation objective, a 1,000-device burst, probe peers through an Agent restart, a restored and a deleted `agent.db` (`test/e2e/two_nodes.py`, [below](#e2e_engineawg2)) | as `E2E_ENGINE=awg`; the Core stack started with `NODE_SYNC_ENABLED=true` and `NODE_PROBE_URL`; a Core and an Agent with revision sync |
+| `E2E_ENGINE=awg2 make test-e2e` | two AmneziaWG nodes on the Core's revision sync: the 15 s revocation objective, a 1,000-device burst, probe peers through an Agent restart, a restored and a deleted `agent.db`; with `E2E_FLEET=1`, two fleet nodes as well: a device installed on both, a region switch, a renewal and revocations on both engines (`test/e2e/two_nodes.py`, [below](#e2e_engineawg2)) | as `E2E_ENGINE=awg`; the Core stack started with `NODE_SYNC_ENABLED=true` and `NODE_PROBE_URL` (and `VPN_FLEET_MODE=all` for `E2E_FLEET=1`); a Core and an Agent with revision sync |
 | `make vet staticcheck golangci-lint vuln fmt-check tidy-check proto-check shellcheck` | static checks (CI runs them all) | Go, Docker for shellcheck |
 | `go test -run '^$' -bench Fleet -benchtime 10x -benchmem ./internal/store/` | the sync store at a fleet node's 65,000 desired peers: status with and without the digest cache, local expiry (one, none due, all at once), the expiry index build, one bare commit (`internal/store/scale_test.go`; results in [architecture.md](architecture.md#fleet-nodes-fleet_addressv1)). Not run by `make test` or CI | Go; about 0.5 GB free in the temporary directory (`TMPDIR`; one 65,000-peer store is about 120 MB) |
 | `make proto-sync-check CORE_DIR=../routevpn-core` | the protocol copy equals the Core's | a Core checkout |
@@ -240,6 +240,13 @@ in Docker. The engine `rvawg0` uses UDP 41820 in the container,
 `IPV4_SUBNET=10.200.70.0/24` and no IPv6. The test's `rv-supervise` stands
 in for systemd.
 
+The node's IP pool (`10.200.70.0/24`) is set only after the node's first
+heartbeat has reported the awg engine backend (`system.engine_backend` in
+the admin node view): the Core accepts a pool that overlaps its fleet range
+`10.200.0.0/16` only for a node whose heartbeat reports `awg` (before, the
+`PUT` is `422 validation_failed` on `cidr`). The Agent needs no pool to
+report, to become healthy or to take the Core's engine settings.
+
 The Agent runs in the node's network namespace from this checkout's binary
 (`AGENT_BIN`), with `ENGINE_BACKEND=awg` and `AWG_ENGINES=default=rvawg0`.
 It runs as `routevpn-agent` in `routevpn-uapi`, with no capability and with
@@ -250,7 +257,9 @@ the state and the sockets are shared volumes (`<prefix>-etc`, `-state`,
 The test reads the engine through UAPI with a small perl client (perl-base
 is in the image). It checks:
 1. check, enrolment and a refused second enrolment;
-2. the node becomes healthy and the Core holds the engine as reported;
+2. the first heartbeat reports `engine_backend` `awg` and the Core then
+   accepts the IP pool; the node becomes healthy and the Core holds the
+   engine as reported;
 3. the engine runs the Core's generated key and settings (`in_sync`);
 4. a device's peer is in the engine exactly when the Core says `active`;
 5. the official client on the configuration as issued: address, DNS, a
@@ -318,10 +327,10 @@ URL, then run the test here:
 
 ```sh
 # routevpn-core (a running stack: the same variables, then
-# docker compose up -d nodegw worker)
-NODE_SYNC_ENABLED=true NODE_PROBE_URL=http://probe.invalid/healthz docker compose up -d --build --wait
-# here
-CORE_DIR=../routevpn-core E2E_ENGINE=awg2 make test-e2e
+# docker compose up -d nodegw worker api)
+NODE_SYNC_ENABLED=true NODE_PROBE_URL=http://probe.invalid/healthz VPN_FLEET_MODE=all docker compose up -d --build --wait
+# here (E2E_FLEET=1: the fleet leg, step 10)
+CORE_DIR=../routevpn-core E2E_ENGINE=awg2 E2E_FLEET=1 make test-e2e
 ```
 
 `NODE_SYNC_ENABLED` is the Core's revision sync rollout switch, read by its
@@ -340,14 +349,26 @@ hold exactly the test's peers).
 The nodes are `<prefix>-a-node` and `<prefix>-b-node` (`<E2E_NET>.10` and
 `.11`), each laid out as in the awg mode, with its Agent
 (`<prefix>-{a,b}-agent`) and volumes (`<prefix>-{a,b}-{etc,state,sock}`);
-the engines use `10.200.72.0/22` and `10.200.76.0/22`. The test reads the
-engines through UAPI and the Core's database (`docker compose exec
-postgres`). It checks:
-1. both nodes report `peersync.v1` (and the Core records `engine_backend`
-   `awg`) and join revision sync: a `vpn_node_sync` row each, with the
+the engines use `10.200.72.0/22` and `10.200.76.0/22`. Both lie in the
+Core's fleet range, so each pool is set after the node's first heartbeat
+has reported the awg backend, as in the awg mode. With `E2E_FLEET=1` there
+are two more nodes, `<prefix>-c-node` and `<prefix>-d-node` (`.12` and
+`.13`, two more regions, `<prefix>-{c,d}-*` containers and volumes), whose
+one engine `default` is the whole fleet range `10.200.0.0/16`: the Agent
+advertises `fleet_address.v1` there, and the Core gives them no IP pool.
+They are started and enrolled with nodes a and b, so that the Core's
+10-minute sync hold (`FleetSyncHold`) mostly passes while a and b are
+tested. The test reads the engines through UAPI and the Core's database
+(`docker compose exec postgres`). It checks:
+1. every node reports `peersync.v1` (and the Core records `engine_backend`
+   `awg`; with `E2E_FLEET=1`, exactly nodes c and d report
+   `fleet_address.v1`, are `not_enabled` for the fleet until the test opts
+   them in with `PUT /admin/nodes/{id}/fleet`, and are then fleet-eligible)
+   and joins revision sync: a `vpn_node_sync` row each, with the
    Agent's `store_id`; after every phase `durable_revision` catches up with
    `desired_revision` and nothing is left to seal;
-2. each node's probe peer is installed and in its engine;
+2. each node's probe peer is installed and in its engine (on nodes c and
+   d with the fleet probe address `10.200.255.254/32`);
 3. one customer with a device on each node is suspended through the admin
    API: both keys are gone from both engines at most 15 s after the API's
    answer, every `vpn_peers.revoked_at` is at most 15 s after the
@@ -375,10 +396,48 @@ postgres`). It checks:
    added to node a's engine by hand is removed (ADR-0048 decision 2: no key
    outside the desired set stays in the engine), and node b's probe peer
    removed by hand comes back, each within 120 s;
-10. no `ensure_peer`, `revoke_peer` or `reconcile` command went through the
-   mailbox for either node after it joined, so the test cannot pass on the
-   legacy path; no server private key in the logs, no ERROR line;
-11. with `E2E_SYNC_ROLLBACK=1` only (CI sets it), the rollback switch: the
+10. with `E2E_FLEET=1` only (CI sets it; the Core's api and worker need
+   `VPN_FLEET_MODE=all`, which the test checks first, and no fleet-eligible
+   node yet: after a failed fleet run, recreate the Core stack with
+   `docker compose down -v`), the fleet (the Core's ADR-0048 Phase 3):
+   - nodes c and d become usable for clients: enabled, healthy,
+     fleet-eligible, a first snapshot, and 10 minutes in revision sync
+     without a break (waited for, at most 12 minutes; never backdated; the
+     wait goes to `awg2-results.json` under `fleet`); the profile of a new
+     device is `404` before its first connect;
+   - a connect in node c's region is `201` with a fleet address; within
+     120 s the device is `active` on both nodes, applied at its generation,
+     and both engines hold its key with exactly that `/32`;
+   - a connect in node d's region is `200` with node d's installation and
+     the same address, and one in node c's region `200` with the first;
+     the device then has exactly two fleet rows and no session row, and
+     its `device_addresses` row is unchanged; `GET
+     /devices/{id}/network` lists both servers with their endpoints and
+     engine keys;
+   - two more devices (one of another account): three addresses, and each
+     engine holds the probe peer and the three keys, nothing else;
+   - `POST /admin/subscriptions/{id}/extend`: within 120 s every
+     installation of the account is at generation + 1, applied, with
+     `not_after` the new end, as a sealed upsert; both keys are in both
+     engines with their address at every read meanwhile; the profile's
+     `expires_at` is the new end; the other account is not renewed;
+   - a device deleted by its owner and an account suspended: each key gone
+     from both engines at most 15 s after the API's answer, the same SQL
+     objective and sealed priority-1 removes as in step 3, reasons
+     `device_revoked` and `account_suspended`;
+   - node d opted out: the remaining key leaves node d's engine within
+     180 s (the worker's `vpn_fleet_reconcile` runs every minute), the row
+     is `revoked` with `node_drained` (a priority-0 remove), node c's
+     installation is untouched, node d is `not_enabled` with no live
+     installation, and the profile lists node c only;
+11. no `ensure_peer`, `revoke_peer` or `reconcile` command went through the
+   mailbox for any node after it joined, so the test cannot pass on the
+   legacy path; no server private key in the logs, no ERROR line. With
+   `E2E_FLEET=1`, nodes c and d are then stopped, disabled and
+   decommissioned, so that step 12 concerns nodes a and b only (it turns
+   revision sync off, which would revoke fleet installations and restart
+   the hold);
+12. with `E2E_SYNC_ROLLBACK=1` only (CI sets it), the rollback switch: the
    Core's `nodegw` is recreated (`docker compose up -d --no-deps --no-build
    nodegw`, the image it ran) with `NODE_SYNC_ENABLED=false`; both nodes
    leave revision sync (no `vpn_node_sync` row; the gateway logs "node left
@@ -392,7 +451,13 @@ postgres`). It checks:
    `nodegw` is recreated with its former value. This adds about two
    minutes; the times (the leave, the first mailbox Reconcile, the
    revocation) go to `awg2-results.json` under `rollback`, those of step 9
-   under `drift`.
+   under `drift`, those of step 10 under `fleet`, `fleet_device_deleted`
+   and `fleet_account_suspended`.
+
+The fleet leg does not prove a client's handshake on a fleet node: there
+is no AmneziaWG client in this mode, so "a renewal never resets a
+session" is shown only as the key and address staying in the engine at
+every read (about every 0.1 s per engine), not as an unbroken tunnel.
 
 The Core's limits are kept, not lifted: an account may register 10
 devices an hour (`devices.register.user`) and a plan or subscription
@@ -522,9 +587,10 @@ checks "End-to-end with the Core (xui)", "(awg)" and "(awg2)", one after
 the other, with their own `E2E_PREFIX`, `E2E_NET` (10.250.0, .1, .2) and
 Compose project; required checks in branch protection must name them). The
 awg leg passes only after integration ([above](#e2e_engineawg)). The awg2
-leg's stack gets `NODE_SYNC_ENABLED=true`, `NODE_PROBE_URL` and
-`E2E_SYNC_ROLLBACK=1` ([above](#e2e_engineawg2)), and it prints
-`awg2-results.json`; the other legs get `NODE_SYNC_ENABLED=false`. It takes the Core from routevpn-core's `main`
+leg's stack gets `NODE_SYNC_ENABLED=true`, `NODE_PROBE_URL`,
+`VPN_FLEET_MODE=all`, `E2E_SYNC_ROLLBACK=1` and `E2E_FLEET=1`
+([above](#e2e_engineawg2)), and it prints `awg2-results.json`; the other
+legs get `NODE_SYNC_ENABLED=false` and `VPN_FLEET_MODE=off`. It takes the Core from routevpn-core's `main`
 (`core-source@main`), so it can pass only once the node gateway's revision
 sync is merged there, and the Agent's sync client here. It installs Python and `cryptography` for the test's driver
 (`actions/setup-python`, pip), and everything runs as the runner's ordinary

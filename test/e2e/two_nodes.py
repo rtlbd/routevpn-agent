@@ -36,15 +36,36 @@ What it proves, reading the engines through UAPI and the Core's database:
   * engine drift on a sync node is repaired by the Agent itself within
     120 s (DRIFT_INTERVAL=30s): a key added by hand goes, a probe peer
     removed by hand comes back;
+  * with E2E_FLEET=1 (CI's awg2 leg; ADR-0048 Phase 3), two more awg nodes c
+    and d (<E2E_NET>.12 and .13, two more regions) whose one engine
+    "default" is the fleet range 10.200.0.0/16: they advertise
+    fleet_address.v1, have no IP pool and their probe peers get
+    10.200.255.254; opted in by the admin API, they become usable once
+    they have been in revision sync for the Core's FleetSyncHold (10 min,
+    waited for, never backdated). A device's first connect in c's region
+    allocates its fleet address and is installed on both nodes; a connect
+    in d's region and again in c's region returns the same address and the
+    installation on that node (two fleet rows, no session row); the
+    profile (GET /devices/{id}/network) lists both servers; a renewal
+    (subscription extended) moves generation and not_after on both nodes
+    while the key never leaves either engine; a device deleted and an
+    account suspended leave both engines within 15 s; node d opted out
+    loses its installations (node_drained) while node c keeps them. The
+    nodes are then decommissioned, before the rollback.
   * with E2E_SYNC_ROLLBACK=1 (CI's awg2 leg), the rollback switch: the
     Core's nodegw recreated with NODE_SYNC_ENABLED=false, both nodes leave
     revision sync and are reconciled through the mailbox, a device is
     provisioned and revoked through the mailbox, nothing else is in the
     engines; nodegw is recreated with its former value afterwards.
 
+The IP pools of nodes a and b (inside the fleet range) are set after each
+node's first heartbeat: the Core accepts a pool that overlaps 10.200.0.0/16
+only for a node that reports the awg engine backend.
+
 The Core's node gateway must run with NODE_SYNC_ENABLED=true (the rollout
 switch, off by default; the Core's .env has false, so export it before
-starting the Core stack): the test checks this first.
+starting the Core stack): the test checks this first. E2E_FLEET=1 also
+needs the Core's api and worker with VPN_FLEET_MODE=all (checked too).
 
 The Core's limits are kept, not lifted: an account may register 10 devices
 an hour (devices.register.user) and a plan allows at most 100
@@ -60,6 +81,7 @@ installed before the handshake. It passes only once the Core's gateway and
 the Agent speak revision sync (ADR-0048 tasks 2.4 and 2.5).
 """
 import concurrent.futures
+import ipaddress
 import json
 import math
 import os
@@ -81,6 +103,12 @@ PREFIX, NET_BASE, NET = e2e.PREFIX, e2e.NET_BASE, e2e.NET
 IFACE, PORT, SOCK, HELPER = e2e.AWG_IFACE, e2e.AWG_PORT, e2e.AWG_SOCK, e2e.AWG_HELPER
 BURST = int(os.environ.get("E2E_BURST_DEVICES", "1000"))
 SYNC_ROLLBACK = os.environ.get("E2E_SYNC_ROLLBACK") == "1"
+FLEET = os.environ.get("E2E_FLEET") == "1"
+# The Core's IPv4 fleet range (migration 00050: fixed), the probe address
+# of a fleet engine (ipam.ProbeAddress, provisioning/probepeers.go) and
+# FleetSyncHold (provisioning/fleetnodes.go), in seconds.
+FLEET_V4, FLEET_PROBE, FLEET_SYNC_HOLD = "10.200.0.0/16", "10.200.255.254/32", 600
+LIVE = ("provisioning", "active")
 PARSE_TRUE = {"1", "t", "T", "TRUE", "true", "True"}  # Go's strconv.ParseBool, as the Core's config reads it
 PER_USER = 10  # devices.register.user: 10 devices an hour per account
 OBJECTIVE = 15.0  # ADR-0048 owner decision 8, seconds
@@ -100,6 +128,8 @@ class Node:
         self.vols = (f"{PREFIX}-{tag}-etc", f"{PREFIX}-{tag}-state", f"{PREFIX}-{tag}-sock")
         self.region = f"{country.lower()}-e2e{tag}{secrets.token_hex(3)}"
         self.id = self.joined_at = self.probe_id = self.probe_pub = None
+        # A fleet node: its one engine is the fleet range; no IP pool.
+        self.fleet = subnet == FLEET_V4
 
     def x(self, *cmd, **kw):
         return e2e.in_node(*cmd, node=self.name, **kw)
@@ -123,6 +153,12 @@ class Node:
 A = Node("a", f"{NET_BASE}.10", "10.200.72.0/22", "SG", "Singapore")
 B = Node("b", f"{NET_BASE}.11", "10.200.76.0/22", "DE", "Frankfurt")
 NODES = (A, B)
+# E2E_FLEET=1: two fleet nodes, the whole fleet range on their one engine
+# "default" (the Agent advertises fleet_address.v1 only so).
+C = Node("c", f"{NET_BASE}.12", FLEET_V4, "NL", "Amsterdam")
+D = Node("d", f"{NET_BASE}.13", FLEET_V4, "JP", "Tokyo")
+FLEET_NODES = (C, D) if FLEET else ()
+ALL = NODES + FLEET_NODES
 
 
 # --- the Core API, paced under Nginx's limits ----------------------------------
@@ -154,6 +190,11 @@ limited = [0]
 def call(method, path, token=None, body=None, ok=(200, 201, 204), pace=None, tries=40):
     """e2e.api, paced, with a 429 (Nginx's or the Core's limiter) retried
     after its Retry-After: a refused request changed nothing."""
+    return request(method, path, token, body, ok, pace, tries)[1]
+
+
+def request(method, path, token=None, body=None, ok=(200, 201, 204), pace=None, tries=40):
+    """call, returning the HTTP status with the data."""
     data = json.dumps(body).encode() if body is not None else None
     for _ in range(tries):
         (pace or PACE).take()
@@ -178,7 +219,7 @@ def call(method, path, token=None, body=None, ok=(200, 201, 204), pace=None, tri
         doc = json.loads(raw) if raw else {}
         if status not in ok:
             raise RuntimeError(f"{method} {path}: HTTP {status}: {raw[:300]!r}")
-        return doc.get("data", doc)
+        return status, doc.get("data", doc)
     raise RuntimeError(f"{method} {path}: still rate limited after {tries} tries")
 
 
@@ -248,17 +289,18 @@ def ids_sql(ids):
     return ", ".join(f"'{i}'" for i in ids)
 
 
-def revocation_times(user_ids):
+def revocation_times(user_ids, col="user_id"):
     """Per revoked peer: revoked_at - revoke_requested_at, and revoked_at -
     the suspension's commit (the revocation job's requested_at, written in
-    the suspending transaction: ADR-0048 decision 8's starting point)."""
+    the suspending transaction: ADR-0048 decision 8's starting point).
+    col: the target of the vpn.revoke_peers job (user_id or device_id)."""
     rows = sql_json(f"""SELECT coalesce(json_agg(json_build_object('node', p.node_id, 'status', p.status,
           'rr', extract(epoch FROM p.revoked_at - p.revoke_requested_at),
           'rc', extract(epoch FROM p.revoked_at - (j.payload->>'requested_at')::timestamptz))), '[]')
         FROM vpn_peers p
-        LEFT JOIN LATERAL (SELECT payload FROM jobs WHERE kind = 'vpn.revoke_peers' AND payload->>'user_id' = p.user_id::text
+        LEFT JOIN LATERAL (SELECT payload FROM jobs WHERE kind = 'vpn.revoke_peers' AND payload->>'{col}' = p.{col}::text
                            ORDER BY created_at DESC LIMIT 1) j ON true
-        WHERE p.user_id IN ({ids_sql(user_ids)})""")
+        WHERE p.{col} IN ({ids_sql(user_ids)})""")
     return rows
 
 
@@ -270,18 +312,21 @@ def summary(xs):
             "p95": round(xs[min(len(xs) - 1, math.ceil(0.95 * len(xs)) - 1)], 3), "max": round(xs[-1], 3)}
 
 
-def record_sql(label, user_ids, count):
-    q = f"SELECT count(*) FROM vpn_peers WHERE user_id IN ({ids_sql(user_ids)}) AND status <> 'revoked'"
+def record_sql(label, user_ids, count, col="user_id", cause="suspension"):
+    """Waits until the Core records every peer of the targets (col: user_id
+    or device_id) revoked, and checks the objective from the commit of the
+    change that caused it (cause: its name in the messages)."""
+    q = f"SELECT count(*) FROM vpn_peers WHERE {col} IN ({ids_sql(user_ids)}) AND status <> 'revoked'"
     wait(f"the Core to record every revocation ({label})", lambda: core_sql(q) == "0", 120, 1)
-    rows = revocation_times(user_ids)
+    rows = revocation_times(user_ids, col)
     check(len(rows) == count and all(r["status"] == "revoked" for r in rows), f"{label}: all {count} peers revoked in the Core")
     rr, rc = summary([r["rr"] for r in rows]), summary([r["rc"] for r in rows if r["rc"] is not None])
     measured[label] = dict(measured.get(label, {}), revoked_minus_revoke_requested_s=rr, revoked_minus_commit_s=rc)
     print(f"  revoked_at - revoke_requested_at: {rr}")
-    print(f"  revoked_at - the suspension's commit: {rc}")
+    print(f"  revoked_at - the {cause}'s commit: {rc}")
     check(rc and rc["n"] == count and rc["max"] <= OBJECTIVE,
-          f"{label}: every peer's revoked_at within {OBJECTIVE:.0f} s of its suspension's commit (max {rc.get('max')} s)")
-    missing = core_sql(f"""SELECT count(*) FROM vpn_peers p WHERE p.user_id IN ({ids_sql(user_ids)}) AND NOT EXISTS (
+          f"{label}: every peer's revoked_at within {OBJECTIVE:.0f} s of its {cause}'s commit (max {rc.get('max')} s)")
+    missing = core_sql(f"""SELECT count(*) FROM vpn_peers p WHERE p.{col} IN ({ids_sql(user_ids)}) AND NOT EXISTS (
         SELECT 1 FROM vpn_node_changes c WHERE c.node_id = p.node_id AND c.peer_id = p.id AND c.kind = 'remove'
         AND c.priority = 1 AND c.revision IS NOT NULL)""")
     check(missing == "0", f"{label}: every removal went through the change log (a sealed priority-1 remove; {missing} without)")
@@ -289,16 +334,16 @@ def record_sql(label, user_ids, count):
 
 # --- the engines -----------------------------------------------------------------
 
-def watch_gone(keys, started, until_done=None, timeout=120):
-    """Reads both engines until no key of keys (public key -> node) is in
-    either and until_done() (if given) is true. Returns, per key, the end of
-    the first read after which the key was no longer seen: an upper bound
-    of when the engine dropped it. A key still present at the timeout gets
-    None."""
+def watch_gone(keys, started, until_done=None, timeout=120, nodes=NODES):
+    """Reads the engines of nodes (a and b) until no key of keys (public
+    key -> node) is in any and until_done() (if given) is true. Returns, per
+    key, the end of the first read after which the key was no longer seen:
+    an upper bound of when the engine dropped it. A key still present at
+    the timeout gets None."""
     seen_last, gone = {}, {}
     while True:
         t_read = time.time()
-        held = A.peers() | B.peers()
+        held = set().union(*(n.peers() for n in nodes))
         t_end = time.time()
         for k in keys:
             if k in held:
@@ -381,6 +426,13 @@ def enrol(n, token):
 def healthy(admin, n):
     v = call("GET", f"/api/v1/admin/nodes/{n.id}", admin.t)
     return v if v.get("health") == "healthy" and v.get("engine") else None
+
+
+def reports_awg(admin, n):
+    """The node's admin view once a heartbeat has reported the awg engine
+    backend (system.engine_backend; only heartbeats write it)."""
+    v = call("GET", f"/api/v1/admin/nodes/{n.id}", admin.t)
+    return v if (v.get("system") or {}).get("engine_backend") == "awg" else None
 
 
 def restart_agent(n, admin, between=None):
@@ -503,6 +555,344 @@ def rollback(admin, plan):
             print(f"  warning: nodegw not recreated with NODE_SYNC_ENABLED={former!r}: {exc}", flush=True)
 
 
+# --- fleet nodes (E2E_FLEET=1; ADR-0048 Phase 3) -------------------------------------
+
+def compose_env(service):
+    """The environments of the Core's running containers of service."""
+    out = []
+    for cid in sh("docker", "compose", "ps", "-q", service, cwd=e2e.CORE_DIR).split():
+        doc = json.loads(sh("docker", "inspect", cid))[0]
+        out.append(dict(e.split("=", 1) for e in doc["Config"]["Env"] if "=" in e))
+    return out
+
+
+def fleet_preflight(admin):
+    """The Core's api and worker run VPN_FLEET_MODE=all (both read it; the
+    worker reconciles, renews and revokes installations) and the api holds
+    the IPv4 fleet pool (migration 00050 seeds it)."""
+    ov = call("GET", "/api/v1/admin/vpn/fleet", admin.t)
+    workers = [e.get("VPN_FLEET_MODE", "").lower() for e in compose_env("worker")]
+    if ov.get("mode") != "all" or not workers or any(m != "all" for m in workers):
+        raise SystemExit(f"e2e: E2E_FLEET=1 needs the Core's api and worker with VPN_FLEET_MODE=all (api {ov.get('mode')!r}, "
+                         f"worker {workers}): export VPN_FLEET_MODE=all before starting the Core stack "
+                         "(docs/testing.md, E2E_ENGINE=awg2)")
+    pools = [(p.get("family"), p.get("cidr")) for p in ov.get("pools") or []]
+    check((4, FLEET_V4) in pools, f"the Core runs VPN_FLEET_MODE=all with the IPv4 fleet pool {FLEET_V4} ({pools})")
+    # A fleet node of an earlier run that failed before retire_fleet_nodes
+    # stays eligible in the Core (its sync row and opt-in remain, and health
+    # does not gate installations), so devices of this run would be
+    # installed on it too.
+    check(ov.get("eligible_nodes") == 0,
+          f"no fleet-eligible node before this run's ({ov.get('eligible_nodes')}; "
+          "after a failed fleet run, recreate the Core stack: docker compose down -v)")
+
+
+def node_fleet(admin, n):
+    """The node's admin view; its fleet object is there while the mode is on."""
+    v = call("GET", f"/api/v1/admin/nodes/{n.id}", admin.t)
+    return v, (v.get("fleet") or {})
+
+
+def fleet_opt_in(admin):
+    step("fleet nodes c and d: not fleet-eligible until an operator opts them in, then eligible")
+    for n in FLEET_NODES:
+        _, f = node_fleet(admin, n)
+        check(f.get("eligible") is False and f.get("reason") == "not_enabled",
+              f"node {n.tag}: enabled, not fleet-eligible before the opt-in (reason {f.get('reason')!r})")
+        v = call("PUT", f"/api/v1/admin/nodes/{n.id}/fleet", admin.t, {"enabled": True})
+        check(v.get("fleet_enabled") is True, f"node {n.tag}: opted into the fleet (fleet_enabled)")
+    for n in FLEET_NODES:
+        def eligible(n=n):
+            _, f = node_fleet(admin, n)
+            return f if f.get("eligible") is True and f.get("reason") is None else None
+        f = wait(f"node {n.tag} to be fleet-eligible", eligible, 60, 2)
+        check(f.get("installations") == 0 and f.get("provisioning") == 0,
+              f"node {n.tag}: fleet-eligible, no installation (its sync hold runs {FLEET_SYNC_HOLD} s from the join)")
+
+
+def fleet_rows(dev):
+    """The device's fleet installations, every status, oldest first; at_end:
+    not_after equals the account's active subscription's ends_at."""
+    return sql_json(f"""SELECT coalesce(json_agg(json_build_object('id', p.id, 'node', p.node_id, 'status', p.status,
+          'address', host(p.address), 'gen', p.generation, 'applied', p.applied_generation,
+          'at_end', p.not_after = (SELECT s.ends_at FROM subscriptions s WHERE s.user_id = p.user_id AND s.status = 'active'
+                                   ORDER BY s.ends_at DESC LIMIT 1),
+          'reason', p.revoke_reason, 'error', p.last_apply_error) ORDER BY p.created_at, p.id), '[]')
+        FROM vpn_peers p WHERE p.device_id = '{dev}' AND p.scope = 'fleet'""")
+
+
+def live_on(rows, n):
+    return [r for r in rows if r["node"] == n.id and r["status"] in LIVE]
+
+
+def session_rows(dev):
+    return int(core_sql(f"SELECT count(*) FROM vpn_peers WHERE device_id = '{dev}' AND scope = 'session'"))
+
+
+def device_address(dev):
+    return sql_json(f"""SELECT coalesce(json_agg(json_build_object('address', host(address), 'pool', pool_id,
+          'allocated_at', allocated_at, 'released_at', released_at, 'reclaim', reclaim_requested_at)), '[]')
+        FROM device_addresses WHERE device_id = '{dev}' AND family = 4""")
+
+
+def on_both(dev, pub, addr):
+    """The device's installation on each fleet node is active and applied at
+    its generation, and each engine holds the key with exactly the fleet
+    address addr: the rows by node tag, or None."""
+    rows = fleet_rows(dev)
+    out = {}
+    for n in FLEET_NODES:
+        live = live_on(rows, n)
+        if len(live) != 1 or live[0]["status"] != "active" or live[0]["applied"] != live[0]["gen"]:
+            return None
+        if n.state()["peers"].get(pub, {}).get("allowed") != [addr]:
+            return None
+        out[n.tag] = live[0]
+    return out
+
+
+def gone_from_fleet(pub, what):
+    """Watches both fleet engines from the API's answer until pub is gone
+    from both; checks the 15 s objective and returns the time."""
+    t0 = time.time()
+    gone = watch_gone({pub: None}, t0, nodes=FLEET_NODES)
+    took = (gone[pub] - t0) if gone[pub] else float("inf")
+    check(took <= OBJECTIVE, f"{what}: the key gone from both fleet engines {took:.2f} s after the API answered (<= {OBJECTIVE:.0f} s)")
+    return round(took, 3)
+
+
+def fleet_leg(admin, plan):
+    fl = measured["fleet"] = {}
+    step("fleet: nodes c and d usable once past their sync hold; two accounts with three devices")
+    # FleetSyncHold from vpn_node_sync.created_at, and a first snapshot,
+    # before the Core creates anything on the node or offers it to a
+    # client (provisioning/fleet.go FleetUsableNodes). Waited for, not
+    # backdated; the nodes joined at the start, so most of it has passed.
+    started = time.time()
+    deadline = started + 720
+    for n in FLEET_NODES:
+        def usable(n=n):
+            v, f = node_fleet(admin, n)
+            if not (f.get("eligible") and v.get("health") == "healthy" and v.get("admin_state") == "enabled"):
+                return None
+            q = (f"SELECT count(*) FROM vpn_node_sync WHERE node_id = '{n.id}' AND snapshot_revision > 0 "
+                 f"AND created_at <= now() - make_interval(secs => {FLEET_SYNC_HOLD})")
+            return v if core_sql(q) == "1" else None
+        wait(f"node {n.tag} to be usable by clients (enabled, healthy, fleet-eligible, a first snapshot, {FLEET_SYNC_HOLD} s "
+             "in revision sync)", usable, max(1.0, deadline - time.time()), 5)
+        r = sync_row(n)
+        check(r and r["created_at"] == n.joined_at,
+              f"node {n.tag}: usable, in the revision sync membership it joined at {n.joined_at} (the hold was not restarted)")
+        fl[f"{n.tag}_in_sync_when_usable_s"] = round(float(core_sql(
+            f"SELECT extract(epoch FROM now() - created_at) FROM vpn_node_sync WHERE node_id = '{n.id}'")), 1)
+    fl["sync_hold_wait_s"] = round(time.time() - started, 1)
+    print(f"  waited {fl['sync_hold_wait_s']} s for the sync hold")
+    # The accounts after the wait: their access tokens (15 min) must last
+    # the rest of the leg.
+    tok1, uid1 = make_customer(admin, plan, "fleet1")
+    tok2, uid2 = make_customer(admin, plan, "fleet2")
+    devs = []  # (token, device, public key)
+    for tok, name in ((tok1, "Fleet 1"), (tok1, "Fleet 2"), (tok2, "Fleet 3")):
+        pub = keypair()[1]
+        devs.append((tok, call("POST", "/api/v1/devices", tok, {"name": name, "platform": "android", "public_key": pub})["id"], pub))
+    (_, d1, pub1), (_, d2, pub2), (_, d3, pub3) = devs
+    st, _ = request("GET", f"/api/v1/devices/{d1}/network", tok1, ok=(200, 404))
+    check(st == 404, f"the device's network profile is 404 before its first connect (no fleet address yet; HTTP {st})")
+
+    step("fleet: the first connect in node c's region allocates the fleet address and installs it on both nodes")
+    st, p_c = request("POST", "/api/v1/vpn/connect", tok1, {"device_id": d1, "region_code": C.region})
+    t_ans = time.time()
+    addr = p_c.get("address") or ""
+    try:
+        net = ipaddress.ip_network(addr)
+    except ValueError:
+        net = None
+    check(st == 201 and net is not None and net.prefixlen == 32 and net.subnet_of(ipaddress.ip_network(FLEET_V4))
+          and addr not in ("10.200.0.1/32", FLEET_PROBE),
+          f"connect in node c's region: 201, a new connection with a fleet address ({addr}, HTTP {st})")
+    row = next((r for r in fleet_rows(d1) if r["id"] == p_c["id"]), None)
+    check(row is not None and row["node"] == C.id and row["address"] + "/32" == addr,
+          "the connection is the device's fleet installation on node c")
+    queued = core_sql(f"""SELECT count(*) FROM jobs WHERE kind = 'vpn.fleet_reconcile_device' AND payload->>'device_id' = '{d1}'
+        AND payload->>'reason' = 'connect'""")
+    check(queued != "0", "the connect queued a vpn.fleet_reconcile_device job (connect) for the other fleet nodes")
+    addr_row = device_address(d1)
+    check(len(addr_row) == 1 and addr_row[0]["released_at"] is None and addr_row[0]["address"] + "/32" == addr,
+          f"one live device_addresses row (IPv4) holds {addr}")
+    both = wait("the device's installation active on nodes c and d, its key in both engines with only its fleet address",
+                lambda: on_both(d1, pub1, addr), 120, 0.5)
+    took = time.time() - t_ans
+    fl["first_connect_answer_to_both_nodes_s"] = round(took, 2)
+    check(True, f"the device is installed on both fleet nodes {took:.1f} s after the connect's answer, {addr} in both engines")
+    p_d = both["d"]
+
+    step("fleet: a region switch: connects in node d's and node c's regions keep the address")
+    st, v = request("POST", "/api/v1/vpn/connect", tok1, {"device_id": d1, "region_code": D.region})
+    check(st == 200 and v.get("id") == p_d["id"] and v.get("address") == addr,
+          f"connect in node d's region: 200, node d's installation, the same address (HTTP {st}, {v.get('address')})")
+    st, v = request("POST", "/api/v1/vpn/connect", tok1, {"device_id": d1, "region_code": C.region})
+    check(st == 200 and v.get("id") == p_c["id"] and v.get("address") == addr,
+          f"connect in node c's region again: 200, the first installation {p_c['id']} (HTTP {st})")
+    rows = fleet_rows(d1)
+    check(len(rows) == 2 and {r["node"] for r in rows} == {C.id, D.id}
+          and all(r["status"] == "active" and r["address"] + "/32" == addr for r in rows) and session_rows(d1) == 0,
+          "the device has exactly two fleet rows (one per node, active, one address) and no session row")
+    check(device_address(d1) == addr_row, "the device's fleet address row is unchanged by the region switch")
+    st, prof = request("GET", f"/api/v1/devices/{d1}/network", tok1)
+    servers = prof.get("servers") or []
+    got = {s.get("region_code"): (s.get("endpoint"), s.get("server_public_key")) for s in servers}
+    want = {n.region: (f"{n.ip}:{PORT}", n.state()["public_key"]) for n in FLEET_NODES}
+    check(st == 200 and prof.get("address") == addr and len(servers) == 2 and got == want,
+          f"the network profile: {prof.get('address')}, servers {sorted(got)} with the nodes' endpoints and engine keys")
+
+    step("fleet: two more devices, one of another account, on both nodes")
+    addrs = {d1: addr}
+    for tok, dev, _ in devs[1:]:
+        st, v = request("POST", "/api/v1/vpn/connect", tok, {"device_id": dev, "region_code": C.region})
+        check(st == 201, f"connect in node c's region: 201 ({v.get('address')})")
+        addrs[dev] = v.get("address")
+    for _, dev, pub in devs[1:]:
+        wait("the device's installation active on both fleet nodes", lambda dev=dev, pub=pub: on_both(dev, pub, addrs[dev]), 120, 0.5)
+        check(session_rows(dev) == 0, f"the device {addrs[dev]} is installed on both fleet nodes, no session row")
+    check(len(set(addrs.values())) == 3, f"three devices, three fleet addresses ({sorted(addrs.values())})")
+    for n in FLEET_NODES:
+        caught_up(n, "the fleet installations")
+        stays(n, {n.probe_pub, pub1, pub2, pub3}, "the engine holds the probe peer and the three installations, nothing else", 5)
+    ov = call("GET", "/api/v1/admin/vpn/fleet", admin.t)
+    fl["overview"] = {k: ov.get(k) for k in ("eligible_nodes", "installations", "missing", "coverage_gap")}
+    check(ov.get("eligible_nodes", 0) >= 2 and (ov.get("installations") or {}).get("active", 0) >= 6,
+          f"GET /admin/vpn/fleet: {fl['overview']}")
+
+    step("fleet: a renewal (the subscription extended) reaches both nodes; the keys never leave the engines")
+    sub1 = core_sql(f"SELECT id FROM subscriptions WHERE user_id = '{uid1}' AND status = 'active'")
+    before = {r["id"]: r for dev in (d1, d2) for r in fleet_rows(dev) if r["status"] == "active"}
+    check(len(before) == 4 and all(r["at_end"] for r in before.values()),
+          "the account's 4 installations carry the subscription's end as not_after")
+    others = {r["id"]: r["gen"] for r in fleet_rows(d3) if r["status"] == "active"}
+    watched = {pub1: addrs[d1], pub2: addrs[d2]}
+    misses, errs, reads = [], [], {n.tag: 0 for n in FLEET_NODES}
+    stop = threading.Event()
+
+    def sample():
+        while not stop.is_set():
+            for n in FLEET_NODES:
+                try:
+                    peers = n.state()["peers"]
+                except Exception as exc:  # noqa: BLE001  (counted; the check below needs reads)
+                    errs.append(f"node {n.tag}: {exc}")
+                    continue
+                reads[n.tag] += 1
+                misses.extend((n.tag, k[:8], peers.get(k)) for k, a in watched.items() if peers.get(k, {}).get("allowed") != [a])
+            time.sleep(0.1)
+    since = db_now()
+    watcher = threading.Thread(target=sample)
+    watcher.start()
+    try:
+        wait("a first read of both fleet engines", lambda: all(reads.values()), 30, 0.1)
+        ext = call("POST", f"/api/v1/admin/subscriptions/{sub1}/extend", admin.t, {"days": 30, "reason": "e2e: fleet renewal"})
+        t0 = time.time()
+
+        def renewed():
+            now = {r["id"]: r for dev in (d1, d2) for r in fleet_rows(dev) if r["id"] in before}
+            ok = len(now) == 4 and all(r["status"] == "active" and r["gen"] == before[i]["gen"] + 1 and r["applied"] == r["gen"]
+                                       and r["at_end"] for i, r in now.items())
+            return now if ok else None
+        after = wait("both nodes to apply the renewal (generation + 1, applied, not_after = the new end)", renewed, 120, 0.5)
+        took = time.time() - t0
+        time.sleep(5)  # more reads after the last apply
+    finally:
+        stop.set()
+        watcher.join()
+    fl["renewal"] = {"extend_answer_to_applied_on_both_s": round(took, 2), "engine_reads": dict(reads), "read_errors": len(errs)}
+    check(True, f"the renewal applied on both nodes {took:.1f} s after the API's answer (ends_at {ext.get('ends_at')})")
+    jobs = core_sql(f"""SELECT count(*) FROM jobs WHERE kind = 'vpn.fleet_reconcile_device' AND payload->>'user_id' = '{uid1}'
+        AND payload->>'reason' = 'renewed' AND created_at > to_timestamp({since})""")
+    check(jobs != "0", "the extension queued a vpn.fleet_reconcile_device job (renewed)")
+    check(all(x >= 3 for x in reads.values()) and not misses,
+          f"both keys stayed in both engines with their fleet address at every read during the renewal "
+          f"({reads} reads, {len(errs)} failed; {len(misses)} misses{': ' + str(misses[:3]) if misses else ''})")
+    unsealed = core_sql(f"""SELECT count(*) FROM vpn_peers p WHERE p.id IN ({ids_sql(after)}) AND NOT EXISTS (
+        SELECT 1 FROM vpn_node_changes c WHERE c.node_id = p.node_id AND c.peer_id = p.id AND c.kind = 'upsert'
+        AND c.generation = p.generation AND c.revision IS NOT NULL)""")
+    check(unsealed == "0", "every renewal reached its node as a sealed upsert at the new generation")
+    check({r["id"]: r["gen"] for r in fleet_rows(d3) if r["status"] == "active"} == others,
+          "the other account's installations were not renewed")
+    st, prof = request("GET", f"/api/v1/devices/{d1}/network", tok1)
+    same = core_sql(f"SELECT ends_at = '{prof.get('expires_at')}'::timestamptz FROM subscriptions WHERE id = '{sub1}'")
+    check(st == 200 and same == "t", f"the network profile's expires_at is the new end ({prof.get('expires_at')})")
+    for n in FLEET_NODES:
+        caught_up(n, "the renewal")
+
+    step("fleet: a device deleted by its owner leaves both engines (device_revoked, a priority-1 remove)")
+    call("DELETE", f"/api/v1/devices/{d1}", tok1, ok=(204,))
+    fl["device_deleted_api_answer_to_both_engines_s"] = gone_from_fleet(pub1, "the deleted device")
+    record_sql("fleet_device_deleted", [d1], 2, col="device_id", cause="deletion")
+    reasons = {r["reason"] for r in fleet_rows(d1)}
+    check(reasons == {"device_revoked"}, f"the deleted device's installations: revoke_reason {reasons}")
+    for n in FLEET_NODES:
+        check({pub2, pub3} <= n.peers(), f"node {n.tag}: the other devices' installations stay")
+
+    step("fleet: an account suspended leaves both engines (account_suspended)")
+    call("POST", f"/api/v1/admin/users/{uid2}/suspend", admin.t, {"reason": "e2e: fleet revocation"})
+    fl["suspension_api_answer_to_both_engines_s"] = gone_from_fleet(pub3, "the suspended account's device")
+    record_sql("fleet_account_suspended", [uid2], 2)
+    reasons = {r["reason"] for r in fleet_rows(d3)}
+    check(reasons == {"account_suspended"}, f"the suspended account's installations: revoke_reason {reasons}")
+    for n in FLEET_NODES:
+        check(pub2 in n.peers(), f"node {n.tag}: the remaining device's installation stays")
+
+    step("fleet: node d opted out: its installation goes (node_drained), node c keeps its own")
+    rows = fleet_rows(d2)
+    live_c, live_d = live_on(rows, C), live_on(rows, D)
+    check(len(live_c) == 1 and len(live_d) == 1, "the remaining device has one live installation on each fleet node")
+    v = call("PUT", f"/api/v1/admin/nodes/{D.id}/fleet", admin.t, {"enabled": False})
+    check(v.get("fleet_enabled") is False, "node d: opted out of the fleet (fleet_enabled false)")
+    t0 = time.time()
+    wait("node d: the device's key to leave its engine (the worker's vpn_fleet_reconcile runs every 60 s)",
+         lambda: pub2 not in D.peers(), 180, 0.5)
+    took = time.time() - t0
+    fl["opt_out_answer_to_key_gone_from_d_s"] = round(took, 1)
+    check(True, f"node d: the device's key gone from its engine {took:.1f} s after the opt-out's answer")
+
+    def drained():
+        r = next((x for x in fleet_rows(d2) if x["id"] == live_d[0]["id"]), None)
+        return r if r and r["status"] == "revoked" else None
+    r = wait("the Core to record node d's installation revoked", drained, 60, 1)
+    check(r["reason"] == "node_drained", f"node d's installation: revoked, revoke_reason {r['reason']!r}")
+    sealed = core_sql(f"""SELECT count(*) FROM vpn_node_changes WHERE node_id = '{D.id}' AND peer_id = '{r['id']}'
+        AND kind = 'remove' AND priority = 0 AND revision IS NOT NULL""")
+    check(sealed != "0", "node d: the removal came as a sealed priority-0 remove (node_drained is not enforcement)")
+    rc = next((x for x in fleet_rows(d2) if x["id"] == live_c[0]["id"]), None)
+    check(rc and rc["status"] == "active" and rc["gen"] == live_c[0]["gen"]
+          and C.state()["peers"].get(pub2, {}).get("allowed") == [addrs[d2]],
+          "node c: its installation of the device is untouched (active, the same generation, the key in the engine)")
+    _, f = node_fleet(admin, D)
+    check(f.get("eligible") is False and f.get("reason") == "not_enabled" and f.get("installations") == 0
+          and f.get("provisioning") == 0 and f.get("revoking") == 0,
+          f"node d: not fleet-eligible (reason {f.get('reason')!r}), no live installation")
+    st, prof = request("GET", f"/api/v1/devices/{d2}/network", tok1)
+    regions = [s.get("region_code") for s in prof.get("servers") or []]
+    check(st == 200 and regions == [C.region], f"the network profile lists node c only ({regions})")
+    for n in FLEET_NODES:
+        caught_up(n, "after the opt-out")
+    stays(D, {D.probe_pub}, "after the opt-out the engine holds the probe peer and nothing else", 5)
+    stays(C, {C.probe_pub, pub2}, "the engine holds the probe peer and the remaining installation", 5)
+    print(f"  {json.dumps(fl)}")
+
+
+def retire_fleet_nodes(admin):
+    """Nodes c and d leave the Core before the rollback, which recreates
+    nodegw and covers nodes a and b only: their Agents are stopped, then the
+    nodes disabled and decommissioned (a local stack used again keeps no
+    fleet node of this run)."""
+    step("fleet nodes c and d retired: Agents stopped, the nodes disabled and decommissioned")
+    for n in FLEET_NODES:
+        sh("docker", "stop", "-t", "30", n.agent)
+        call("POST", f"/api/v1/admin/nodes/{n.id}/disable", admin.t, {"reason": "e2e: the fleet leg is over"})
+        v = call("POST", f"/api/v1/admin/nodes/{n.id}/decommission", admin.t, {"reason": "e2e: the fleet leg is over"})
+        check(v.get("decommissioned_at"), f"node {n.tag}: decommissioned")
+
+
 # --- the test ----------------------------------------------------------------------
 
 def main():
@@ -515,45 +905,64 @@ def main():
         raise SystemExit(f"e2e: E2E_ENGINE=awg2 needs the Core's nodegw with NODE_SYNC_ENABLED=true (it has {switch!r}): "
                          "export NODE_SYNC_ENABLED=true before starting the Core stack, whose .env has false "
                          "(docs/testing.md, E2E_ENGINE=awg2)")
-    step("setup (awg2): the test network and two nodes with the pinned engine and its baseline")
+    step(f"setup (awg2): the test network and {len(ALL)} nodes with the pinned engine and its baseline")
     cleanup()
     sh("docker", "network", "create", "--subnet", f"{NET_BASE}.0/24", NET)
-    for n in NODES:
+    # E2E_FLEET: nodes c and d start here, so that their FleetSyncHold runs
+    # out while nodes a and b are tested.
+    for n in ALL:
         start_node(n)
 
-    step("Core: engine settings, a node in each of two regions, enrolment, the Agents")
+    step(f"Core: engine settings, a node in each of {len(ALL)} regions, enrolment, the Agents; "
+         "each IP pool after the node's first heartbeat")
     admin = Admin()
+    if FLEET:
+        fleet_preflight(admin)
     e2e.save_settings(admin.t, e2e.BASE_PARAMS)
-    for n in NODES:
+    for n in ALL:
         n.id = call("POST", "/api/v1/admin/nodes", admin.t, {
             "name": f"agent-{n.region}", "country_code": n.country, "city": n.city, "region_code": n.region,
             "public_host": n.ip, "vpn_port": PORT, "max_peers": 2000, "bandwidth_mbps": 1000})["id"]
-        call("PUT", f"/api/v1/admin/nodes/{n.id}/engines/default/ip-pools/ipv4", admin.t, {"cidr": n.subnet})
         enrol(n, call("POST", f"/api/v1/admin/nodes/{n.id}/enrolment-token", admin.t)["token"])
-    for n in NODES:
+    for n in ALL:
+        # The Core accepts a pool overlapping its IPv4 fleet range
+        # 10.200.0.0/16 only for a node whose heartbeat reported the awg
+        # backend (ipam checkFleetPoolPrefix; a 422 on "cidr" before), and
+        # only the heartbeat writes it. A fleet node gets no pool at all.
+        wait(f"node {n.tag}'s first heartbeat to report the awg engine backend", lambda n=n: reports_awg(admin, n), 90, 1)
+        check(True, f"node {n.tag}: its heartbeat reports engine_backend awg")
+        if not n.fleet:
+            call("PUT", f"/api/v1/admin/nodes/{n.id}/engines/default/ip-pools/ipv4", admin.t, {"cidr": n.subnet})
+            check(True, f"node {n.tag}: the Core accepts the IP pool {n.subnet} (inside the fleet range) after that heartbeat")
+    for n in ALL:
         v = wait(f"node {n.tag} to become healthy with its engine reported", lambda n=n: healthy(admin, n), 90, 1)
         check(v["engine"].get("ipv4_subnet") == n.subnet and v["engine"].get("listen_port") == PORT,
               f"node {n.tag}: the Core holds the engine as reported ({n.subnet}, UDP {PORT})")
         wait(f"node {n.tag}'s engine to be in sync with the Core", lambda n=n: e2e.engine_in_sync_awg(admin.t, n.id), 90, 2)
         call("POST", f"/api/v1/admin/nodes/{n.id}/enable", admin.t)
 
-    step("both nodes are on the revision sync path (peersync.v1), not the mailbox")
-    for n in NODES:
+    step(f"{'all' if FLEET else 'both'} nodes are on the revision sync path (peersync.v1), not the mailbox")
+    for n in ALL:
         def reports_sync(n=n):
             doc = call("GET", f"/api/v1/admin/nodes/{n.id}", admin.t)
             return doc if "peersync.v1" in (doc.get("capabilities") or []) else None
         v = wait(f"node {n.tag} to report peersync.v1", reports_sync, 60, 2)
         check(True, f"node {n.tag} reports peersync.v1 ({', '.join(v['capabilities'])})")
+        if FLEET:
+            check(("fleet_address.v1" in v["capabilities"]) == n.fleet,
+                  f"node {n.tag}: fleet_address.v1 {'reported' if n.fleet else 'not reported'} ({n.subnet})")
         backend = core_sql(f"SELECT coalesce(engine_backend, '') FROM vpn_node_status WHERE node_id = '{n.id}'")
         check(backend == "awg", f"node {n.tag}: the Core records engine_backend awg ({backend!r})")
         row = wait(f"node {n.tag} to join revision sync (a vpn_node_sync row)", lambda n=n: sync_row(n), 60, 1)
         n.joined_at = row["created_at"]
         check(row["store_id"] is not None, f"node {n.tag}: joined at {n.joined_at}, store_id {row['store_id']} recorded")
+    if FLEET:
+        fleet_opt_in(admin)
 
     step("(iii) each node's permanent probe peer")
-    for n in NODES:
+    for n in ALL:
         call("POST", f"/api/v1/admin/nodes/{n.id}/probe", admin.t, ok=(202,))
-    for n in NODES:
+    for n in ALL:
         def installed(n=n):
             p = sql_json(f"""SELECT json_build_object('id', id, 'pub', encode(public_key, 'base64'), 'installed', installed_at IS NOT NULL)
                 FROM vpn_probe_peers WHERE node_id = '{n.id}' AND engine_id = 'default'""")
@@ -567,7 +976,12 @@ def main():
         p = wait(f"node {n.tag}'s probe peer to be installed", installed, 180, 2)
         n.probe_id, n.probe_pub = p["id"], p["pub"].replace("\n", "")
         check(n.probe_pub in n.peers(), f"node {n.tag}: the probe peer {n.probe_id} is in the engine")
-    for n in NODES:
+        if n.fleet:
+            # No pool: the Core gives a fleet engine's probe peer the fleet
+            # probe address (provisioning/probepeers.go ProbeRanges).
+            allowed = n.state()["peers"][n.probe_pub]["allowed"]
+            check(allowed == [FLEET_PROBE], f"node {n.tag}: the probe peer has the fleet probe address {FLEET_PROBE} ({allowed})")
+    for n in ALL:
         caught_up(n, "the probe peers")
 
     step("(i) one customer with a device on each node is suspended")
@@ -762,8 +1176,11 @@ def main():
     check(True, f"node b: the probe peer is back in the engine after {back_s:.1f} s")
     measured["drift"] = {"stray_key_removed_s": round(stray_s, 1), "probe_peer_back_s": round(back_s, 1), "poll_s": 1}
 
+    if FLEET:
+        fleet_leg(admin, plan)
+
     step("the legacy path was not used, and the logs")
-    for n in NODES:
+    for n in ALL:
         cmds = sql_json(f"""SELECT coalesce(json_agg(json_build_object('kind', kind, 'status', status, 'created_at', created_at)), '[]')
             FROM agent_commands WHERE node_id = '{n.id}' AND kind IN ('ensure_peer', 'revoke_peer', 'reconcile')
             AND created_at > '{n.joined_at}'""")
@@ -778,6 +1195,8 @@ def main():
         errors = [line for line in logs.splitlines() if "level=ERROR" in line]
         check(not errors, f"node {n.tag}: no ERROR lines in the Agent's log ({len(errors)}){': ' + errors[0] if errors else ''}")
 
+    if FLEET:
+        retire_fleet_nodes(admin)
     if SYNC_ROLLBACK:
         rollback(admin, plan)
     else:
@@ -788,11 +1207,12 @@ def main():
 
 
 def cleanup():
-    for n in NODES:
+    # Nodes c and d too, with E2E_FLEET unset: an earlier run may have left them.
+    for n in (A, B, C, D):
         for c in (n.agent, n.name):
             subprocess.run(["docker", "rm", "-f", c], capture_output=True)
     subprocess.run(["docker", "network", "rm", NET], capture_output=True)
-    for n in NODES:
+    for n in (A, B, C, D):
         for v in n.vols:
             subprocess.run(["docker", "volume", "rm", "-f", v], capture_output=True)
 
@@ -803,7 +1223,7 @@ if __name__ == "__main__":
         main()
     except BaseException as exc:
         error = str(exc) or type(exc).__name__
-        for n in NODES:
+        for n in ALL:
             for c, lines in ((n.agent, 80), (n.name, 30)):
                 r = subprocess.run(["docker", "logs", "--tail", str(lines), c], capture_output=True, text=True)
                 print(f"\n--- the last log lines of {c} ---\n{r.stdout}{r.stderr}", flush=True)
