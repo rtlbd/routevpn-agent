@@ -24,7 +24,7 @@ ExecStartPre=+/usr/local/libexec/routevpn/routevpn-awg-helper check %i
 # anything changes its socket's attributes (inotify IN_ATTRIB), so the mode
 # cannot be set after it started; SO_PEERCRED still names the engine (U4).
 ExecStart=/usr/local/libexec/routevpn/routevpn-awg-helper exec %i
-# As the engine user with the ambient CAP_NET_ADMIN (no `+`, E10): waits up
+# As the engine user with the same ambient capabilities (no `+`, E10): waits up
 # to 10 s for the interface and the UAPI socket, sets the tunnel address,
 # the MTU and the link up, and checks the socket is 0660 in routevpn-uapi.
 ExecStartPost=/usr/local/libexec/routevpn/routevpn-awg-helper ifup %i
@@ -32,10 +32,15 @@ Environment=WG_PROCESS_FOREGROUND=1 LOG_LEVEL=error
 Restart=always
 RestartSec=2
 
-# CAP_NET_ADMIN only: the engine creates its TUN and sets its MTU
-# (SIOCSIFMTU). The engine user is not in routevpn-uapi.
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+# CAP_NET_ADMIN: the engine creates its TUN and sets its MTU (SIOCSIFMTU).
+# CAP_NET_BIND_SERVICE: the engine binds its UDP listen port itself (set by
+# the Agent over UAPI), and a port below net.ipv4.ip_unprivileged_port_start
+# (1024 on Debian), such as UDP 443, needs it. Nothing else. The ambient set
+# survives the helper's sh -> perl -> amneziawg-go execs (no setuid, no file
+# capabilities; NoNewPrivileges does not clear it). The engine user is not
+# in routevpn-uapi.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 ProtectSystem=strict
 # No RuntimeDirectory= (E9): the socket directory comes from tmpfiles

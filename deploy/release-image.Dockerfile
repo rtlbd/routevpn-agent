@@ -8,8 +8,8 @@
 # Data only: no shell and nothing to run. The build context is dist/ after
 # `make dist` and the release workflow's VERSION file; the image holds exactly
 # the files SHA256SUMS lists, plus SHA256SUMS and VERSION: the Agent's five
-# and, for `install.sh --engine awg` (Phase 1, installed by hand; the Core's
-# node setup still serves only the 3x-ui files), the pinned amneziawg-go
+# and, for `install.sh --engine awg` (by hand, or by the Core's one-command
+# setup of a fleet node, Core ADR-0048 decision 55), the pinned amneziawg-go
 # builds, the engine and baseline units, the helper and the tmpfiles entry
 # (deploy/engine.lock, docs/install.md). The files are the
 # same for every platform, so the image is built for linux/amd64 and

@@ -257,8 +257,9 @@ ADR-0048); it is a gate under test, not a production claim.
 
 - **Debian 13 only** (systemd 257, nftables 1.1, kernel 6.12); the
   installer refuses anything else.
-- **By hand, from a GitHub release.** The Core's one-command node setup
-  still serves only the 3x-ui files (owner decision 3).
+- **From the Core or by hand.** The Core's one-command setup can now set
+  up a fleet node (the Core's ADR-0048 decision 55; needs Core v0.4.0 or
+  later). Installing by hand from a GitHub release, as below, still works.
 - The default is unchanged: without `--engine awg` the installer sets up a
   3x-ui node exactly as described above, and a 3x-ui node never gets any of
   the files below.
@@ -272,8 +273,10 @@ ADR-0048); it is a gate under test, not a production claim.
 - Choose for every engine an interface name `rvawg0` to `rvawg15`, a UDP
   port and an IPv4 subnet inside the fleet range `10.200.0.0/16` (/16 to
   /29, network address). The port may not be 51820 (WireGuard's and
-  3x-ui's) and must be free; the subnet may not overlap another engine or
-  any address or route of the host (a `wg0`, Docker networks).
+  3x-ui's) and must be free. Ports below 1024, such as UDP 443, are
+  allowed: the engine binds its port itself and its unit grants
+  `CAP_NET_BIND_SERVICE` for that. The subnet may not overlap another
+  engine or any address or route of the host (a `wg0`, Docker networks).
 - The installer **refuses** to run while Docker, ufw or firewalld is
   active, or while any forward chain has a policy of drop (nftables,
   iptables-nft, loaded legacy iptables), because their verdicts apply to
@@ -390,10 +393,11 @@ routevpn-netbase`, then `systemctl restart routevpn-awg@<iface>`.
   starts, `routevpn-awg-helper check` (root) refuses a bad name or
   configuration, an existing non-TUN interface of that name, or a table
   that is missing, stale or changed since it was loaded; then it enables
-  forwarding. The engine runs as `routevpn-awg` with `CAP_NET_ADMIN` only;
-  its UAPI socket is `/run/amneziawg/<iface>.sock`,
-  `routevpn-awg:routevpn-uapi` 0660. `routevpn-awg-helper ifup` then sets
-  the address, the MTU and the link up.
+  forwarding. The engine runs as `routevpn-awg` with `CAP_NET_ADMIN` and
+  `CAP_NET_BIND_SERVICE` only; its UAPI socket is
+  `/run/amneziawg/<iface>.sock`, `routevpn-awg:routevpn-uapi` 0660.
+  `routevpn-awg-helper ifup` then sets the address, the MTU and the link
+  up.
 - Forwarding is switched on at run time only (no `/etc/sysctl.d` file):
   `net.ipv4.ip_forward=1`, and with an IPv6 subnet first `accept_ra=2` on
   `UPLINK6` (an `accept_ra` of 0 is left alone), then
