@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rtlbd/routevpn-agent/internal/engine"
 )
@@ -152,9 +153,17 @@ func TestSetEnginePortInUseLeaksNothing(t *testing.T) {
 	if !errors.Is(err, engine.ErrPrecondition) || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("err %v", err)
 	}
-	logs := strings.Join(h.fake[0].allLogs(), "\n")
-	if !strings.Contains(logs, "invalid UAPI operation") {
-		t.Fatalf("expected the engine to log a raw fragment: %q", logs)
+	// The fake answers errno before it reads the rest of the payload, so the
+	// raw-fragment line can be logged just after SetEngine returns.
+	var logs string
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		logs = strings.Join(h.fake[0].allLogs(), "\n")
+		if strings.Contains(logs, "invalid UAPI operation") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected the engine to log a raw fragment: %q", logs)
+		}
 	}
 	for _, secret := range []string{hexKey(priv), hexKey(hpk)} {
 		if strings.Contains(logs, secret) || strings.Contains(h.log.String(), secret) {

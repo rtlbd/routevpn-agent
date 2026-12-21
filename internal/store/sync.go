@@ -15,6 +15,11 @@ package store
 //     their keys.
 //   - staging/<snapshot_id>/: the chunks of a snapshot in transfer, by
 //     big-endian chunk index, and its meta record.
+//   - expiry/<not_after><peer_id>: an index of the desired records' local
+//     expiry (8 bytes big-endian Unix nanoseconds, then the peer ID; empty
+//     value), so local expiry never scans the whole desired set. It is a
+//     hint: an entry is acted on only when the desired record still has
+//     that not_after. The cursor's expiry_indexed says it is complete.
 //
 // Every method is one bbolt transaction (fsynced on commit): what a
 // SyncAck reports is on disk before it is sent.
@@ -28,6 +33,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -39,6 +45,7 @@ var (
 	bucketSync      = []byte("sync")
 	bucketPeerState = []byte("peerstate")
 	bucketStaging   = []byte("staging")
+	bucketExpiry    = []byte("expiry")
 	keyCursor       = []byte("cursor")
 	keyStagingMeta  = []byte("meta")
 )
@@ -55,6 +62,10 @@ const (
 	MaxSnapshotEntries = 2 * MaxSyncPeers
 	// MaxSnapshotChunks bounds a snapshot's chunk count.
 	MaxSnapshotChunks = 4096
+	// MaxExpiryPerCall bounds the peers one ExpireDesired removes, so a
+	// mass expiry holds the store's write lock for one bounded
+	// transaction at a time (the receipt path writes too).
+	MaxExpiryPerCall = 4096
 )
 
 // Ops and statuses of a PeerState.
@@ -96,6 +107,10 @@ type Cursor struct {
 	// NextExpiry is no later than the earliest Desired.NotAfter (zero:
 	// none is set).
 	NextExpiry time.Time `json:"next_expiry,omitzero"`
+	// ExpiryIndexed: the expiry index names every desired record with a
+	// NotAfter. A cursor written before the index existed reads false, and
+	// the index is then built once (ExpireDesired, CommitSnapshot).
+	ExpiryIndexed bool `json:"expiry_indexed,omitempty"`
 }
 
 // PeerState is the engine work for one peer.
@@ -165,6 +180,10 @@ type SyncStatus struct {
 type SyncChange struct {
 	// Changed is true when anything for the engine changed.
 	Changed bool
+	// Renewed counts upserts that changed only the generation and
+	// not_after of a peer the engine holds as applied: stored as applied
+	// at once, with no engine work (their outcomes wait to be reported).
+	Renewed int
 	// Ignored counts upserts and removes fenced off by a generation.
 	Ignored int
 	// Durable is the cursor after the call.
@@ -290,6 +309,83 @@ func removalOf(d *Desired, ps *PeerState) *Desired {
 	return nil
 }
 
+// --- the expiry index -------------------------------------------------------------
+
+// expiryNanos is t in Unix nanoseconds, clamped to 0..MaxInt64 (UnixNano
+// is undefined outside it): the order of times is kept.
+func expiryNanos(t time.Time) uint64 {
+	switch {
+	case t.Before(time.Unix(0, 0)):
+		return 0
+	case t.After(time.Unix(0, math.MaxInt64)):
+		return math.MaxInt64
+	}
+	return uint64(t.UnixNano()) // clamped to 0..MaxInt64 above
+}
+
+func expiryKey(t time.Time, id string) []byte {
+	k := make([]byte, 8, 8+len(id))
+	binary.BigEndian.PutUint64(k, expiryNanos(t))
+	return append(k, id...)
+}
+
+// setExpiry moves peer id's index entry from old's NotAfter (old may be
+// nil) to at (zero: none).
+func setExpiry(tx *bolt.Tx, id string, old *Desired, at time.Time) error {
+	if old != nil && !old.NotAfter.IsZero() && !old.NotAfter.Equal(at) {
+		if b := tx.Bucket(bucketExpiry); b != nil {
+			if err := b.Delete(expiryKey(old.NotAfter, id)); err != nil {
+				return err
+			}
+		}
+	}
+	if at.IsZero() {
+		return nil
+	}
+	b, err := tx.CreateBucketIfNotExists(bucketExpiry)
+	if err != nil {
+		return err
+	}
+	return b.Put(expiryKey(at, id), []byte{})
+}
+
+// rebuildExpiry builds the expiry index anew from the desired records.
+func rebuildExpiry(tx *bolt.Tx) error {
+	if tx.Bucket(bucketExpiry) != nil {
+		if err := tx.DeleteBucket(bucketExpiry); err != nil {
+			return err
+		}
+	}
+	idx, err := tx.CreateBucket(bucketExpiry)
+	if err != nil {
+		return err
+	}
+	b := tx.Bucket(bucketDesired)
+	if b == nil {
+		return nil
+	}
+	return b.ForEach(func(k, v []byte) error {
+		d, err := decodeDesired(k, v)
+		if err != nil || d.NotAfter.IsZero() {
+			return nil //nolint:nilerr // unreadable records name no peer (L5)
+		}
+		return idx.Put(expiryKey(d.NotAfter, string(k)), []byte{})
+	})
+}
+
+// firstExpiry is the earliest time the index names (zero: none).
+func firstExpiry(tx *bolt.Tx) time.Time {
+	b := tx.Bucket(bucketExpiry)
+	if b == nil {
+		return time.Time{}
+	}
+	k, _ := b.Cursor().First()
+	if len(k) < 8 {
+		return time.Time{}
+	}
+	return time.Unix(0, int64(binary.BigEndian.Uint64(k))).UTC() //nolint:gosec // written from 0..MaxInt64
+}
+
 func earlier(a, b time.Time) time.Time {
 	switch {
 	case a.IsZero():
@@ -307,7 +403,7 @@ func earlier(a, b time.Time) time.Time {
 // is created anew.
 func (s *Store) EnsureStoreID() (string, error) {
 	var id string
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		m := tx.Bucket(bucketMeta)
 		if v := m.Get([]byte(MetaStoreID)); len(v) > 0 {
 			id = string(v)
@@ -337,19 +433,41 @@ func (s *Store) SyncCursor(nodeID string) (Cursor, bool, error) {
 // --- deltas and removes --------------------------------------------------------
 
 type syncTx struct {
-	tx     *bolt.Tx
-	now    time.Time
-	count  int // desired records
-	expiry time.Time
-	ch     SyncChange
+	tx  *bolt.Tx
+	now time.Time
+	// count is the number of desired records, read only when an upsert
+	// adds one (desiredCount): Stats walks the whole bucket, which removes,
+	// renewals and expiry never need. -1 until read; pending holds the
+	// changes made before (Stats reads the committed pages: the count at
+	// the start of the transaction).
+	count   int
+	pending int
+	expiry  time.Time
+	ch      SyncChange
 }
 
 func newSyncTx(tx *bolt.Tx, now time.Time) (*syncTx, error) {
-	b, err := desiredBucket(tx)
-	if err != nil {
+	if _, err := desiredBucket(tx); err != nil {
 		return nil, err
 	}
-	return &syncTx{tx: tx, now: now.UTC(), count: b.Stats().KeyN}, nil
+	return &syncTx{tx: tx, now: now.UTC(), count: -1}, nil
+}
+
+// desiredCount returns the number of desired records now (read once).
+func (t *syncTx) desiredCount() int {
+	if t.count < 0 {
+		t.count = t.tx.Bucket(bucketDesired).Stats().KeyN + t.pending
+	}
+	return t.count
+}
+
+// counted records that the desired records changed by d.
+func (t *syncTx) counted(d int) {
+	if t.count >= 0 {
+		t.count += d
+	} else {
+		t.pending += d
+	}
 }
 
 // remove applies one PeerRemove: ignored below the desired generation;
@@ -385,7 +503,10 @@ func (t *syncTx) writeRemove(r SyncRemove, d *Desired, ps *PeerState) error {
 		if err := t.tx.Bucket(bucketDesired).Delete([]byte(r.ID)); err != nil {
 			return err
 		}
-		t.count--
+		if err := setExpiry(t.tx, r.ID, d, time.Time{}); err != nil {
+			return err
+		}
+		t.counted(-1)
 	}
 	// The applied record stays until the removal is read back, so the
 	// peer's last usage can still be read.
@@ -435,8 +556,13 @@ func (t *syncTx) writeUpsert(u SyncUpsert, d *Desired, ps *PeerState) error {
 	if u.Desired == nil && reason == "" {
 		reason = ReasonInvalidPeer
 	}
-	if reason == "" && d == nil && t.count >= MaxSyncPeers {
+	if reason == "" && d == nil && t.desiredCount() >= MaxSyncPeers {
 		reason = ReasonTooManyPeers
+	}
+	if reason == "" {
+		if renewed, err := t.renew(u, d, ps); err != nil || renewed {
+			return err
+		}
 	}
 	t.ch.Changed = true
 	if reason != "" {
@@ -444,7 +570,10 @@ func (t *syncTx) writeUpsert(u SyncUpsert, d *Desired, ps *PeerState) error {
 			if err := t.tx.Bucket(bucketDesired).Delete([]byte(u.ID)); err != nil {
 				return err
 			}
-			t.count--
+			if err := setExpiry(t.tx, u.ID, d, time.Time{}); err != nil {
+				return err
+			}
+			t.counted(-1)
 		}
 		// The peer leaves the desired set: a key an older record (or a
 		// pending removal) has in the engine is removed.
@@ -460,8 +589,11 @@ func (t *syncTx) writeUpsert(u SyncUpsert, d *Desired, ps *PeerState) error {
 	if err := t.tx.Bucket(bucketDesired).Put([]byte(u.ID), raw); err != nil {
 		return err
 	}
+	if err := setExpiry(t.tx, u.ID, d, rec.NotAfter); err != nil {
+		return err
+	}
 	if d == nil {
-		t.count++
+		t.counted(1)
 	}
 	if !rec.NotAfter.IsZero() {
 		t.expiry = earlier(t.expiry, rec.NotAfter)
@@ -470,6 +602,56 @@ func (t *syncTx) writeUpsert(u SyncUpsert, d *Desired, ps *PeerState) error {
 	// pending) is dropped by the engine with the new one (re-keyed peers,
 	// awg Apply) or by the next restore's reconciliation.
 	return putPeerState(t.tx, u.ID, &PeerState{Generation: u.Generation, Op: OpUpsert, Status: StatusPending, UpdatedAt: t.now})
+}
+
+// renew stores a renewal (ADR-0048 Phase 3: the Core bumps the generation
+// and sets a new not_after when a subscription is extended): an upsert
+// with the same public key, addresses and engine as the desired record d,
+// whose generation the engine already holds as applied (the applied
+// record is at d's generation, and the peer state, if any, is that
+// upsert, applied, with no older key to drop). Nothing about the peer in
+// the engine changes, so there is no engine work at all: no removal and
+// re-creation, no session reset, no new usage epoch. The desired record
+// (generation, not_after, expiry index), the applied record's generation
+// and the peer state (applied, unreported: the outcome is reported like
+// any other) change in this transaction. It reports whether u was one.
+func (t *syncTx) renew(u SyncUpsert, d *Desired, ps *PeerState) (bool, error) {
+	if d == nil || u.Desired == nil || !sameEnginePeer(d, u.Desired) {
+		return false, nil
+	}
+	if ps != nil && (ps.Op != OpUpsert || ps.Status != StatusApplied || ps.Generation != d.Generation || ps.Removing != nil) {
+		return false, nil
+	}
+	ap, err := get[Applied](t.tx, bucketApplied, u.ID)
+	if err != nil || ap == nil || ap.Generation != d.Generation {
+		return false, nil //nolint:nilerr // an unreadable applied record: the engine path decides
+	}
+	rec := *u.Desired
+	rec.Generation, rec.UpdatedAt = u.Generation, t.now
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return false, err
+	}
+	if err := t.tx.Bucket(bucketDesired).Put([]byte(u.ID), raw); err != nil {
+		return false, err
+	}
+	if err := setExpiry(t.tx, u.ID, d, rec.NotAfter); err != nil {
+		return false, err
+	}
+	if !rec.NotAfter.IsZero() {
+		t.expiry = earlier(t.expiry, rec.NotAfter)
+	}
+	if err := put(t.tx, bucketApplied, u.ID, Applied{Generation: u.Generation, Engine: ap.Engine, At: t.now}); err != nil {
+		return false, err
+	}
+	t.ch.Renewed++
+	return true, putPeerState(t.tx, u.ID, &PeerState{Generation: u.Generation, Op: OpUpsert, Status: StatusApplied, UpdatedAt: t.now})
+}
+
+// sameEnginePeer: a and b put the same peer into the engine (key,
+// addresses and engine); generation and not_after may differ.
+func sameEnginePeer(a, b *Desired) bool {
+	return bytes.Equal(a.PublicKey, b.PublicKey) && slices.Equal(a.AllowedIPs, b.AllowedIPs) && a.EngineID == b.EngineID
 }
 
 func checkBatch(ups []SyncUpsert, rms []SyncRemove) error {
@@ -499,7 +681,7 @@ func (s *Store) ApplyDelta(nodeID string, from, to uint64, ups []SyncUpsert, rms
 		return SyncChange{}, err
 	}
 	var ch SyncChange
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *bolt.Tx) error {
 		c, _ := readCursor(tx, nodeID)
 		ch.Durable = c.DurableRevision
 		if to <= c.DurableRevision {
@@ -527,7 +709,7 @@ func (s *Store) ApplyDelta(nodeID string, from, to uint64, ups []SyncUpsert, rms
 		if err := writeCursor(tx, c); err != nil {
 			return err
 		}
-		ch.Changed, ch.Ignored, ch.Durable = t.ch.Changed, t.ch.Ignored, to
+		ch.Changed, ch.Renewed, ch.Ignored, ch.Durable = t.ch.Changed, t.ch.Renewed, t.ch.Ignored, to
 		return nil
 	})
 	return ch, err
@@ -541,7 +723,7 @@ func (s *Store) ApplyRemoves(nodeID string, rms []SyncRemove, now time.Time) (Sy
 		return SyncChange{}, err
 	}
 	var ch SyncChange
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *bolt.Tx) error {
 		c, _ := readCursor(tx, nodeID)
 		t, err := newSyncTx(tx, now)
 		if err != nil {
@@ -598,7 +780,7 @@ func (s *Store) StageBegin(nodeID, id string, target uint64, count uint32) (uint
 		return 0, fmt.Errorf("%w: chunk_count %d is not in 1..%d", ErrSnapshotInvalid, count, MaxSnapshotChunks)
 	}
 	var stored uint32
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		if c, _ := readCursor(tx, nodeID); committed(c, id, target) {
 			stored = count
 			return nil
@@ -652,7 +834,7 @@ func (s *Store) StageBegin(nodeID, id string, target uint64, count uint32) (uint
 func (s *Store) StageChunk(nodeID, id string, index uint32, c Chunk) (uint32, error) {
 	var stored uint32
 	var invalid error
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		cur, _ := readCursor(tx, nodeID)
 		root := tx.Bucket(bucketStaging)
 		var b *bolt.Bucket
@@ -713,7 +895,7 @@ var ErrSnapshotCommitted = errors.New("store: snapshot already committed")
 
 // DiscardStaging deletes every staged snapshot.
 func (s *Store) DiscardStaging() error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketStaging) == nil {
 			return nil
 		}
@@ -757,7 +939,7 @@ func (s *Store) CommitSnapshot(nodeID, id string, target uint64, count uint32, n
 	var ch SyncChange
 	var stored uint32
 	var invalid, incomplete error
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *bolt.Tx) error {
 		c, _ := readCursor(tx, nodeID)
 		if committed(c, id, target) {
 			ch.Durable, stored = c.DurableRevision, count
@@ -811,11 +993,19 @@ func (s *Store) CommitSnapshot(nodeID, id string, target uint64, count uint32, n
 		if invalid != nil {
 			return root.DeleteBucket([]byte(id))
 		}
+		if !c.ExpiryIndexed {
+			// No cursor of this node, or one from before the index: the
+			// records kept from before may have expiries it does not name.
+			if err := rebuildExpiry(tx); err != nil {
+				return err
+			}
+		}
 		changed, err := replaceDesired(tx, ups, rms, now)
 		if err != nil {
 			return err
 		}
-		c = Cursor{NodeID: nodeID, DurableRevision: target, SnapshotRevision: target, SnapshotID: id, UpdatedAt: now, NextExpiry: changed.expiry}
+		c = Cursor{NodeID: nodeID, DurableRevision: target, SnapshotRevision: target, SnapshotID: id, UpdatedAt: now, NextExpiry: changed.expiry,
+			ExpiryIndexed: true}
 		if err := writeCursor(tx, c); err != nil {
 			return err
 		}
@@ -875,7 +1065,7 @@ func replaceDesired(tx *bolt.Tx, ups []SyncUpsert, rms []SyncRemove, now time.Ti
 			if err := tx.Bucket(bucketDesired).Delete([]byte(r.ID)); err != nil {
 				return nil, err
 			}
-			t.count--
+			t.counted(-1)
 			continue
 		}
 		if err := t.remove(r); err != nil {
@@ -1042,7 +1232,7 @@ type SyncOutcome struct {
 func (s *Store) RecordSyncOutcomes(outs []SyncOutcome, now time.Time) ([]string, error) {
 	now = now.UTC()
 	var recorded []string
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		recorded = recorded[:0]
 		for _, o := range outs {
 			ps, err := getPeerState(tx, o.ID)
@@ -1095,7 +1285,7 @@ func (s *Store) RecordRestored(applied map[string]uint64, failed map[string]Sync
 		return nil
 	}
 	now = now.UTC()
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *bolt.Tx) error {
 		for id, gen := range applied {
 			ps, err := getPeerState(tx, id)
 			if err != nil || ps == nil || ps.Op != OpUpsert || ps.Generation != gen || ps.Status == StatusApplied {
@@ -1182,7 +1372,7 @@ func (s *Store) MarkSyncReported(reports []SyncReport, now time.Time) error {
 	if len(reports) == 0 {
 		return nil
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		for _, r := range reports {
 			ps, err := getPeerState(tx, r.ID)
 			if err != nil || ps == nil || ps.Generation != r.State.Generation || ps.Op != r.State.Op ||
@@ -1201,7 +1391,7 @@ func (s *Store) MarkSyncReported(reports []SyncReport, now time.Time) error {
 // UnreportAllSync marks every applied or failed outcome unreported, so a
 // new stream sends them again (the Core applies them idempotently).
 func (s *Store) UnreportAllSync() error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketPeerState)
 		if b == nil {
 			return nil
@@ -1236,10 +1426,13 @@ func (s *Store) UnreportAllSync() error {
 // states. It returns how many it deleted.
 func (s *Store) PruneSyncStates(now time.Time, grace time.Duration) (int, error) {
 	n := 0
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	// Called every status tick: the digest is dropped only when a state
+	// went (an applied upsert whose desired record is gone is in it).
+	err := s.updateIfChanged(func(tx *bolt.Tx) (bool, error) {
+		n = 0
 		b := tx.Bucket(bucketPeerState)
 		if b == nil {
-			return nil
+			return false, nil
 		}
 		var old [][]byte
 		err := b.ForEach(func(k, v []byte) error {
@@ -1254,15 +1447,15 @@ func (s *Store) PruneSyncStates(now time.Time, grace time.Duration) (int, error)
 			return nil
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, k := range old {
 			if err := b.Delete(k); err != nil {
-				return err
+				return true, err
 			}
 		}
 		n = len(old)
-		return nil
+		return n > 0, nil
 	})
 	return n, err
 }
@@ -1392,48 +1585,73 @@ func (s *Store) DesiredKeys() (map[string]string, int, error) {
 
 // ExpireDesired removes the desired peers whose NotAfter is not after at
 // (the Core's clock) as removes at their generation, and returns their
-// IDs. It reads only the cursor before the cursor's NextExpiry.
+// IDs: at most MaxExpiryPerCall in one transaction (the cursor's
+// NextExpiry then stays due, and the next call goes on). It reads only
+// the cursor before the cursor's NextExpiry, and then only the due part
+// of the expiry index: never the whole desired set (but once, to build
+// the index for a cursor written before it existed).
 func (s *Store) ExpireDesired(nodeID string, at, now time.Time) ([]string, error) {
 	c, _, err := s.SyncCursor(nodeID)
 	if err != nil || c.NextExpiry.IsZero() || at.Before(c.NextExpiry) {
 		return nil, err
 	}
 	var expired []string
-	err = s.db.Update(func(tx *bolt.Tx) error {
+	// A due cursor whose peers were renewed removes nothing: the digest
+	// (the index and the cursor are not in it) is then kept.
+	err = s.updateIfChanged(func(tx *bolt.Tx) (bool, error) {
 		expired = expired[:0]
 		c, _ := readCursor(tx, nodeID)
+		if c.NodeID != nodeID {
+			return false, nil
+		}
+		if !c.ExpiryIndexed {
+			if err := rebuildExpiry(tx); err != nil {
+				return false, err
+			}
+			c.ExpiryIndexed = true
+		}
 		t, err := newSyncTx(tx, now)
 		if err != nil {
-			return err
+			return false, err
 		}
 		var drop []SyncRemove
-		next := time.Time{}
-		err = tx.Bucket(bucketDesired).ForEach(func(k, v []byte) error {
-			d, err := decodeDesired(k, v)
-			if err != nil || d.NotAfter.IsZero() {
-				return nil //nolint:nilerr // unreadable records are the restore's business (L5)
+		var stale [][]byte
+		if idx := tx.Bucket(bucketExpiry); idx != nil {
+			due := expiryNanos(at)
+			cur := idx.Cursor()
+			for k, _ := cur.First(); k != nil && len(drop) < MaxExpiryPerCall; k, _ = cur.Next() {
+				if len(k) < 8 {
+					stale = append(stale, slices.Clone(k))
+					continue
+				}
+				if binary.BigEndian.Uint64(k) > due {
+					break
+				}
+				id := string(k[8:])
+				d := getDesired(tx, id)
+				if d == nil || d.NotAfter.IsZero() || !bytes.Equal(expiryKey(d.NotAfter, id), k) {
+					stale = append(stale, slices.Clone(k)) // the record changed or went
+					continue
+				}
+				if at.Before(d.NotAfter) {
+					continue // only past the clamped range
+				}
+				drop = append(drop, SyncRemove{ID: id, Generation: d.Generation})
 			}
-			if !at.Before(d.NotAfter) {
-				drop = append(drop, SyncRemove{ID: string(k), Generation: d.Generation})
-				return nil
+			for _, k := range stale {
+				if err := idx.Delete(k); err != nil {
+					return false, err
+				}
 			}
-			next = earlier(next, d.NotAfter)
-			return nil
-		})
-		if err != nil {
-			return err
 		}
 		for _, r := range drop {
-			if err := t.remove(r); err != nil {
-				return err
+			if err := t.remove(r); err != nil { // also deletes its index entry
+				return true, err
 			}
 			expired = append(expired, r.ID)
 		}
-		if c.NodeID != nodeID {
-			return nil
-		}
-		c.NextExpiry = next
-		return writeCursor(tx, c)
+		c.NextExpiry = firstExpiry(tx)
+		return len(drop) > 0, writeCursor(tx, c)
 	})
 	return expired, err
 }
@@ -1464,40 +1682,127 @@ func Digest(gens map[string]uint64) [32]byte {
 	return out
 }
 
+// digestCache is the desired-set digest as of a count of begun digest
+// writes (Store.digestBegun).
+type digestCache struct {
+	valid  bool
+	writes uint64
+	sum    [32]byte
+	count  uint32
+	// corrupt: a desired record could not be decoded.
+	corrupt bool
+}
+
+func (s *Store) cachedDigest(writes uint64) (digestCache, bool) {
+	s.dmu.Lock()
+	defer s.dmu.Unlock()
+	if s.digest.valid && s.digest.writes == writes {
+		return s.digest, true
+	}
+	return digestCache{}, false
+}
+
+func (s *Store) keepDigest(d digestCache) {
+	s.dmu.Lock()
+	defer s.dmu.Unlock()
+	if !s.digest.valid || d.writes >= s.digest.writes {
+		s.digest = d
+	}
+}
+
+// invalidateDigest drops the cached digest (tests and benchmarks).
+func (s *Store) invalidateDigest() {
+	s.digestBegun.Add(1)
+	s.digestDone.Add(1)
+}
+
 // SyncStatus reads the cursor of nodeID, the counts of failed and pending
 // desired peers, the store's identity and the digest of the desired set:
 // every desired record, and every upsert received that failed the
 // Agent's checks (desired by the Core, held as failed), except those at
 // or below their tombstone. Removed peers are not in it.
+//
+// The digest and the desired count are cached until a write that may
+// change them (Store.update): a fleet node's 65,000 records are read
+// again only after such a write, not for every status, heartbeat or
+// write of usage, outcomes or reported marks.
+//
+// The cache is used and filled only when the read transaction is known
+// to see exactly the state after the first N digest writes, N being the
+// cache key: digestDone (loaded first) equals digestBegun, so no such
+// write was in flight, and digestBegun is still N once the transaction
+// has started, so none committed since. Otherwise (a write in flight)
+// the digest is recomputed and not kept. A status between a write's
+// commit and its end therefore never reports the old digest at the new
+// revision.
 func (s *Store) SyncStatus(nodeID string) (SyncStatus, error) {
 	var st SyncStatus
+	done := s.digestDone.Load()
+	writes := s.digestBegun.Load()
+	quiet := done == writes
+	var dc digestCache
+	hit := false
+	if quiet {
+		dc, hit = s.cachedDigest(writes)
+	}
+	if s.testBeforeStatusRead != nil {
+		s.testBeforeStatusRead()
+	}
+	stable := false
 	err := s.db.View(func(tx *bolt.Tx) error {
+		// The snapshot is fixed: every digest write it sees counted
+		// itself in digestBegun before its commit.
+		stable = quiet && s.digestBegun.Load() == writes
+		hit = hit && stable
 		st.TxID = tx.ID()
 		c, corrupt := readCursor(tx, nodeID)
 		st.DurableRevision, st.SnapshotRevision, st.Corrupt = c.DurableRevision, c.SnapshotRevision, corrupt
 		st.StoreID = string(tx.Bucket(bucketMeta).Get([]byte(MetaStoreID)))
-		gens := map[string]uint64{}
 		tombGen := func(id string) uint64 {
 			if t := getTomb(tx, id); t != nil {
 				return t.Generation
 			}
 			return 0
 		}
-		if b := tx.Bucket(bucketDesired); b != nil {
-			err := b.ForEach(func(k, v []byte) error {
-				d, err := decodeDesired(k, v)
-				if err != nil {
-					st.Corrupt = true
+		var gens map[string]uint64
+		if !hit {
+			dc = digestCache{valid: true, writes: writes}
+			gens = map[string]uint64{}
+			if b := tx.Bucket(bucketDesired); b != nil {
+				err := b.ForEach(func(k, v []byte) error {
+					d, err := decodeDesired(k, v)
+					if err != nil {
+						dc.corrupt = true
+						return nil
+					}
+					if d.Generation > tombGen(string(k)) {
+						gens[string(k)] = d.Generation
+					}
 					return nil
+				})
+				if err != nil {
+					return err
 				}
-				if d.Generation > tombGen(string(k)) {
-					gens[string(k)] = d.Generation
-				}
-				return nil
-			})
-			if err != nil {
-				return err
 			}
+		}
+		// A peer state is counted (failed, pending) when its peer is in
+		// the desired set: its desired record is above the tombstone, or,
+		// with no (readable) record, the state's own generation is.
+		desiredState := func(id string, ps *PeerState) bool {
+			if !hit {
+				if _, desired := gens[id]; desired {
+					return true
+				}
+				if getDesired(tx, id) != nil || ps.Generation <= tombGen(id) {
+					return false // a stale state, or tombstoned
+				}
+				gens[id] = ps.Generation
+				return true
+			}
+			if d := getDesired(tx, id); d != nil {
+				return d.Generation > tombGen(id)
+			}
+			return ps.Generation > tombGen(id)
 		}
 		if b := tx.Bucket(bucketPeerState); b != nil {
 			err := b.ForEach(func(k, v []byte) error {
@@ -1509,12 +1814,11 @@ func (s *Store) SyncStatus(nodeID string) (SyncStatus, error) {
 				if ps.Op != OpUpsert {
 					return nil
 				}
-				id := string(k)
-				if _, desired := gens[id]; !desired {
-					if getDesired(tx, id) != nil || ps.Generation <= tombGen(id) {
-						return nil // a stale state, or tombstoned
-					}
-					gens[id] = ps.Generation
+				if hit && ps.Status != StatusFailed && ps.Status != StatusPending {
+					return nil // counts nothing (and the digest is cached)
+				}
+				if !desiredState(string(k), &ps) {
+					return nil
 				}
 				switch ps.Status {
 				case StatusFailed:
@@ -1528,10 +1832,17 @@ func (s *Store) SyncStatus(nodeID string) (SyncStatus, error) {
 				return err
 			}
 		}
-		st.Digest = Digest(gens)
-		st.DesiredCount = uint32(len(gens)) //nolint:gosec // bounded by MaxSyncPeers and the snapshot bound
+		if !hit {
+			dc.sum = Digest(gens)
+			dc.count = uint32(len(gens)) //nolint:gosec // bounded by MaxSyncPeers and the snapshot bound
+		}
+		st.Digest, st.DesiredCount = dc.sum, dc.count
+		st.Corrupt = st.Corrupt || dc.corrupt
 		return nil
 	})
+	if err == nil && !hit && stable {
+		s.keepDigest(dc)
+	}
 	return st, err
 }
 
@@ -1555,7 +1866,7 @@ func EmptyDigest() []byte {
 // ResetSyncCursor forgets the cursor (a corrupt store: the Core sends a
 // snapshot).
 func (s *Store) ResetSyncCursor() error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketSync)
 		if b == nil {
 			return nil
@@ -1584,7 +1895,7 @@ func (s *Store) LeaveSync() (revision uint64, left bool, err error) {
 	if err != nil || !left {
 		return 0, false, err
 	}
-	err = s.db.Update(func(tx *bolt.Tx) error {
+	err = s.update(func(tx *bolt.Tx) error {
 		revision, left = 0, has(tx)
 		if !left {
 			return nil
@@ -1598,7 +1909,7 @@ func (s *Store) LeaveSync() (revision uint64, left bool, err error) {
 				return err
 			}
 		}
-		for _, name := range [][]byte{bucketPeerState, bucketStaging} {
+		for _, name := range [][]byte{bucketPeerState, bucketStaging, bucketExpiry} {
 			if tx.Bucket(name) != nil {
 				if err := tx.DeleteBucket(name); err != nil {
 					return err

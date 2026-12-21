@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -63,7 +65,75 @@ type EngineSettings struct {
 }
 
 // Store is safe for concurrent use.
-type Store struct{ db *bolt.DB }
+type Store struct {
+	db *bolt.DB
+
+	// digestBegun and digestDone count the writes that may change the
+	// desired-set digest (every update): digestBegun is bumped before
+	// such a write commits, digestDone after it returned. While they
+	// differ a write is in flight. The digest is cached by digestBegun,
+	// and only by a status that saw them equal and digestBegun unchanged
+	// once its read transaction had started (SyncStatus, sync.go).
+	digestBegun atomic.Uint64
+	digestDone  atomic.Uint64
+	dmu         sync.Mutex
+	digest      digestCache
+
+	// Test hooks (nil outside tests).
+	testAfterCommit      func()
+	testBeforeStatusRead func()
+}
+
+// update runs fn in one read-write transaction (fsynced on commit) and
+// invalidates the cached desired-set digest. Every write of this package
+// goes through update, updateIfChanged, or updateKeepsDigest when it can
+// never change the digest (TestEveryWriteInvalidatesOrIsListed).
+func (s *Store) update(fn func(*bolt.Tx) error) error {
+	// Before the commit: a status whose read transaction sees it also
+	// sees the count change. After it returned (deferred, so a panic
+	// cannot leave the write in flight): until then no status uses or
+	// fills the cache.
+	s.digestBegun.Add(1)
+	defer s.digestDone.Add(1)
+	err := s.db.Update(fn)
+	if s.testAfterCommit != nil {
+		s.testAfterCommit()
+	}
+	return err
+}
+
+// updateIfChanged is update for writes that change the digest's inputs
+// only sometimes and know when (they run often, mostly deleting nothing):
+// the digest is invalidated when fn reports a change, or fails.
+func (s *Store) updateIfChanged(fn func(*bolt.Tx) (bool, error)) error {
+	began := false
+	defer func() {
+		if began {
+			s.digestDone.Add(1)
+		}
+	}()
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		changed, err := fn(tx)
+		if changed || err != nil {
+			began = true
+			s.digestBegun.Add(1) // inside the transaction: before its commit
+		}
+		return err
+	})
+	if err != nil && !began {
+		began = true // the commit failed: invalidate (cautious)
+		s.digestBegun.Add(1)
+	}
+	return err
+}
+
+// updateKeepsDigest is update for writes that touch none of the digest's
+// inputs: the desired records, the tombstones, and the existence, op and
+// generation of the peer states. They are the frequent ones (usage,
+// applied records, reported marks, outcomes, meta).
+func (s *Store) updateKeepsDigest(fn func(*bolt.Tx) error) error {
+	return s.db.Update(fn)
+}
 
 // Open opens (or creates) the database. A second Agent on the same file
 // fails after timeout.
@@ -128,7 +198,7 @@ func (s *Store) PeerState(peerID string) (applied *Applied, tomb *Tombstone, err
 
 // SetApplied records that generation gen of the peer is on the engine.
 func (s *Store) SetApplied(peerID string, a Applied) error {
-	return s.db.Update(func(tx *bolt.Tx) error { return put(tx, bucketApplied, peerID, a) })
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error { return put(tx, bucketApplied, peerID, a) })
 }
 
 // SetAppliedMany records several peers in one transaction.
@@ -136,7 +206,7 @@ func (s *Store) SetAppliedMany(m map[string]Applied) error {
 	if len(m) == 0 {
 		return nil
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		for id, a := range m {
 			if err := put(tx, bucketApplied, id, a); err != nil {
 				return err
@@ -149,7 +219,7 @@ func (s *Store) SetAppliedMany(m map[string]Applied) error {
 // Revoke removes the applied record and raises the tombstone to gen (it
 // never lowers one).
 func (s *Store) Revoke(peerID string, gen uint64, now time.Time) error {
-	return s.db.Update(func(tx *bolt.Tx) error { return revoke(tx, peerID, gen, now) })
+	return s.update(func(tx *bolt.Tx) error { return revoke(tx, peerID, gen, now) })
 }
 
 func revoke(tx *bolt.Tx, peerID string, gen uint64, now time.Time) error {
@@ -172,7 +242,7 @@ func (s *Store) Forget(peerIDs []string) error {
 	if len(peerIDs) == 0 {
 		return nil
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		for _, id := range peerIDs {
 			if err := tx.Bucket(bucketApplied).Delete([]byte(id)); err != nil {
 				return err
@@ -217,7 +287,8 @@ func (s *Store) Tombstones() (map[string]Tombstone, error) {
 // PruneTombstones deletes tombstones older than TombstoneRetention.
 func (s *Store) PruneTombstones(now time.Time) (int, error) {
 	n := 0
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateIfChanged(func(tx *bolt.Tx) (bool, error) {
+		n = 0
 		b := tx.Bucket(bucketTombstones)
 		var old [][]byte
 		err := b.ForEach(func(k, v []byte) error {
@@ -228,15 +299,15 @@ func (s *Store) PruneTombstones(now time.Time) (int, error) {
 			return nil
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
 		for _, k := range old {
 			if err := b.Delete(k); err != nil {
-				return err
+				return true, err
 			}
 		}
 		n = len(old)
-		return nil
+		return n > 0, nil
 	})
 	return n, err
 }
@@ -247,7 +318,7 @@ func (s *Store) NewUsageEpoch(peerIDs ...string) error {
 	if len(peerIDs) == 0 {
 		return nil
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		for _, id := range peerIDs {
 			u, err := get[Usage](tx, bucketUsage, id)
 			if err != nil {
@@ -278,7 +349,7 @@ type Sample struct {
 // reported. A counter that went down starts a new epoch.
 func (s *Store) ObserveUsage(readings map[string][2]uint64) ([]Sample, error) {
 	var out []Sample
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		for id, r := range readings {
 			u, err := get[Usage](tx, bucketUsage, id)
 			if err != nil {
@@ -310,7 +381,7 @@ func (s *Store) ObserveUsage(readings map[string][2]uint64) ([]Sample, error) {
 // UnreportUsage marks samples as not sent (the message failed), so the
 // next round sends them again with a new sequence.
 func (s *Store) UnreportUsage(peerIDs []string) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error {
 		for _, id := range peerIDs {
 			u, err := get[Usage](tx, bucketUsage, id)
 			if err != nil {
@@ -340,7 +411,7 @@ func (s *Store) Meta(key string) (string, error) {
 
 // SetMeta writes a small string value.
 func (s *Store) SetMeta(key, value string) error {
-	return s.db.Update(func(tx *bolt.Tx) error { return tx.Bucket(bucketMeta).Put([]byte(key), []byte(value)) })
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error { return tx.Bucket(bucketMeta).Put([]byte(key), []byte(value)) })
 }
 
 // EngineSettings returns the settings last applied to an engine, or nil.
@@ -356,7 +427,7 @@ func (s *Store) EngineSettings(engineID string) (*EngineSettings, error) {
 
 // SetEngineSettings records the settings applied to an engine.
 func (s *Store) SetEngineSettings(engineID string, e EngineSettings) error {
-	return s.db.Update(func(tx *bolt.Tx) error { return put(tx, bucketEngines, engineID, e) })
+	return s.updateKeepsDigest(func(tx *bolt.Tx) error { return put(tx, bucketEngines, engineID, e) })
 }
 
 // AllEngineSettings returns the applied settings of every engine.

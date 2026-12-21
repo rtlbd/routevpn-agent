@@ -36,6 +36,12 @@ import (
 const (
 	CapPeers   = "peers.v1"
 	CapEngines = "engines.v1"
+	// CapFleetAddress says the node can serve fleet installations (the
+	// Core's ADR-0048 Phase 3): devices keep one address from the fleet
+	// range on every fleet node. Advertised only by an awg Agent with
+	// revision sync and exactly one engine, called "default", whose IPv4
+	// subnet is the whole fleet range (fleetNode).
+	CapFleetAddress = "fleet_address.v1"
 )
 
 // Options configures an Agent.
@@ -112,6 +118,8 @@ type Agent struct {
 	holdUntil time.Time
 	// awgVersion reads AWG_VERSION_FILE for the heartbeat (awgversion.go).
 	awgVersion *awgVersionFile
+	// fleet: the configuration makes this a fleet node (fleetNode).
+	fleet bool
 }
 
 // New returns an Agent.
@@ -130,6 +138,7 @@ func New(o Options) *Agent {
 	if o.Config != nil && o.Config.EngineBackend == config.BackendAWG {
 		a.awg, a.proc.awg, a.proc.local = true, true, o.Local
 		a.awgVersion = &awgVersionFile{path: o.Config.AWG.VersionFile, log: o.Log}
+		a.fleet = fleetNode(o.Config)
 		if o.Node != nil && o.Node.NodeID != "" {
 			a.proc.sync = newSyncer(o.Store, o.Log, o.Node.NodeID, o.Now)
 		}
@@ -273,7 +282,11 @@ func (a *Agent) trySend(ctx context.Context, msg *agentv1.ConnectRequest) bool {
 // of non-default engines out of a reconciliation for an Agent without
 // engines.v1, and the Agent would then remove them. engine_settings.v1
 // depends only on the sealing key, which is loaded at start; peersync.v1
-// only on ENGINE_BACKEND=awg (never with 3x-ui).
+// only on ENGINE_BACKEND=awg (never with 3x-ui); fleet_address.v1 only on
+// the configuration read at start (fleetNode) and on peersync.v1. None of
+// them changes while the process runs (an engine that is down does not
+// withdraw one), so the Agent never makes a capability flap; only a
+// restart with another configuration or binary changes them.
 func (a *Agent) capabilities(*engine.View) []string {
 	caps := []string{CapPeers, CapEngines}
 	if a.proc.seal != nil {
@@ -281,8 +294,29 @@ func (a *Agent) capabilities(*engine.View) []string {
 	}
 	if a.proc.sync != nil {
 		caps = append(caps, CapPeerSync)
+		if a.fleet {
+			caps = append(caps, CapFleetAddress)
+		}
 	}
 	return caps
+}
+
+// fleetNode reports whether cfg makes a fleet node (ADR-0048 Phase 3):
+// ENGINE_BACKEND=awg, exactly one engine, that engine called "default",
+// and its IPv4 subnet exactly the fleet range 10.200.0.0/16
+// (config.AWGFleetIPv4), so every fleet address the Core hands out fits
+// it. The Core installs fleet peers and the node's probe peer (whose
+// address, 10.200.255.254, it never gives a device) on the engine named
+// "default"; an engine with another ID would take neither. The engine
+// subnets come from the per-engine files (config.LoadAWGEngines, before
+// New).
+func fleetNode(cfg *config.Config) bool {
+	return cfg != nil && cfg.EngineBackend == config.BackendAWG && len(cfg.AWG.Engines) == 1 &&
+		cfg.AWG.Engines[0].ID == engine.DefaultID && cfg.AWG.Engines[0].IPv4 == config.AWGFleetIPv4 &&
+		// ADR-0048 decision 33: fleet installations are IPv4-only until IPv6
+		// is verified on the nodes, and a dual-stack engine needs a /128 on
+		// every peer (checkAddresses), so such an engine is not a fleet engine.
+		!cfg.AWG.Engines[0].IPv6.IsValid()
 }
 
 // needsEngines: one engine called "default" is reported the old way

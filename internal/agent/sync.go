@@ -618,8 +618,11 @@ func (s *syncer) delta(id string, ps *agentv1.PeerSync, now time.Time) (*agentv1
 		return syncFailure(id, agentv1.CommandStatus_COMMAND_STATUS_INTERNAL, "the delta could not be stored", nil), false
 	}
 	s.log.Info("PeerSync delta stored", slog.Uint64("from", ps.GetFromRevision()), slog.Uint64("to", ch.Durable),
-		slog.Int("upserts", len(ups)), slog.Int("removes", len(rms)), slog.Int("ignored", ch.Ignored), slog.Uint64("priority", uint64(ps.GetPriority())))
-	return syncOK(id, ack(ch.Durable)), ch.Changed
+		slog.Int("upserts", len(ups)), slog.Int("removes", len(rms)), slog.Int("renewed", ch.Renewed), slog.Int("ignored", ch.Ignored),
+		slog.Uint64("priority", uint64(ps.GetPriority())))
+	// A renewal needs no engine work, only its outcome reported: the loop
+	// is woken for that too.
+	return syncOK(id, ack(ch.Durable)), ch.Changed || ch.Renewed > 0
 }
 
 func (s *syncer) removeOnly(id string, ps *agentv1.PeerSync, now time.Time) (*agentv1.CommandResult, bool) {
