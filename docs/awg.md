@@ -18,7 +18,7 @@ peer changes) is measured by `make test-awg`, not here.
 |---|---|
 | Source | `amneziawg-go` tag `v3.1.20261116`, commit `08fe3d33bbb116be09a6183d02609311b8b0c9e8` |
 | `--version` | prints `0.0.20250522` (`version.go:3`), not the tag: never used; the version comes from `amneziawg-go.version` beside the binary (`AWG_VERSION_FILE`), whose tag without the `v` every heartbeat reports as `host_info.awg_version` |
-| Run as | `amneziawg-go -f rvawgN`, `WG_PROCESS_FOREGROUND=1`, user `routevpn-awg`, ambient `CAP_NET_ADMIN` |
+| Run as | `amneziawg-go -f rvawgN`, `WG_PROCESS_FOREGROUND=1`, user `routevpn-awg`, ambient `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE` (a listen port below 1024, such as UDP 443) |
 | Log level | `LOG_LEVEL` unset or unknown is `error` (`main.go:100-110`, despite the comment saying info) |
 
 A newer engine is refused until it has been verified the same way

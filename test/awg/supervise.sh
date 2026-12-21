@@ -6,13 +6,14 @@
 # Mirrors deploy/routevpn-awg@.service:
 #   ExecStartPre=+helper check IFACE   as root
 #   ExecStart=helper exec IFACE        as routevpn-awg with only CAP_NET_ADMIN
-#                                      (ambient), UMask=0077,
+#                                      and CAP_NET_BIND_SERVICE (ambient),
+#                                      UMask=0077,
 #                                      WG_PROCESS_FOREGROUND=1 LOG_LEVEL=error;
 #                                      the helper binds the UAPI socket 0660
 #                                      and execs amneziawg-go -f IFACE with
 #                                      WG_UAPI_FD=3
 #   ExecStartPost=helper ifup IFACE    as routevpn-awg with the same
-#                                      capability (no "+")
+#                                      capabilities (no "+")
 #   Restart=on-failure, RestartSec=2
 # The sandboxing directives (ProtectSystem=, SystemCallFilter=, ...) are not
 # reproduced: run.sh checks the unit file with systemd-analyze, and the
@@ -39,7 +40,8 @@ as_engine() {
     "$@"
   else
     setpriv --reuid=routevpn-awg --regid=routevpn-awg --clear-groups \
-      --inh-caps=-all,+net_admin --ambient-caps=-all,+net_admin --bounding-set=-all,+net_admin -- "$@"
+      --inh-caps=-all,+net_admin,+net_bind_service --ambient-caps=-all,+net_admin,+net_bind_service \
+      --bounding-set=-all,+net_admin,+net_bind_service -- "$@"
   fi
 }
 log() { echo "rv-supervise[$iface] $(date -u +%H:%M:%S.%3N) $*"; }

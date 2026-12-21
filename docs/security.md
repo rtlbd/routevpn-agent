@@ -102,17 +102,27 @@ Requirement IDs are those of the Phase 1 contract; files are under
 
 - Its own system user `routevpn-awg` (no home, no login), **not** in
   `routevpn-uapi`; the helper refuses to start it if it is.
-- `CAP_NET_ADMIN` only (bounding set and ambient): the engine creates its
-  TUN and must set its MTU. `NoNewPrivileges`, `ProtectSystem=strict` with
-  only `/run/amneziawg` writable (no `-`: a missing directory fails the
-  start), `ProtectHome`, `PrivateTmp`, `UMask=0077`, `KeyringMode=private`,
+- `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE` only (bounding set and
+  ambient): the engine creates its TUN and must set its MTU, and it binds
+  its UDP listen port itself when the Agent sets it over UAPI. A port below
+  `net.ipv4.ip_unprivileged_port_start` (1024 on Debian), such as UDP 443,
+  needs `CAP_NET_BIND_SERVICE`. That capability only lets a process bind
+  ports below 1024; it gives no other privilege, and `CAP_NET_ADMIN`
+  already lets the engine user change far more of the host's network.
+  The ambient set reaches the engine through the helper's `sh`, `perl`
+  and `exec` (no setuid binary, no file capabilities, so
+  `NoNewPrivileges` does not clear it). `NoNewPrivileges`,
+  `ProtectSystem=strict` with only `/run/amneziawg` writable (no `-`: a
+  missing directory fails the start), `ProtectHome`, `PrivateTmp`,
+  `UMask=0077`, `KeyringMode=private`,
   `DevicePolicy=closed` with `DeviceAllow=/dev/net/tun rw`,
   `RestrictNamespaces`, address families `AF_UNIX AF_NETLINK AF_INET
   AF_INET6`, `SystemCallFilter=@system-service ~@privileged`, the kernel,
   clock, hostname, control-group and `/proc` protections,
   `MemoryDenyWriteExecute`, `RemoveIPC`. `systemd-analyze security
-  --offline=yes` rates it 1.8 ("OK") with systemd 255; measure it again on
-  Debian 13 (docs/testing.md).
+  --offline=yes` rates it 1.9 ("OK") with systemd 255 (1.8 without
+  `CAP_NET_BIND_SERVICE`); measure it again on Debian 13
+  (docs/testing.md).
 - No `RuntimeDirectory=` (E9): `/run/amneziawg` comes from tmpfiles,
   `routevpn-awg:routevpn-uapi` 2750, and is checked before every start.
 - The UAPI socket `/run/amneziawg/<iface>.sock` is `routevpn-awg`'s,
@@ -126,9 +136,9 @@ Requirement IDs are those of the Phase 1 contract; files are under
   are therefore the same PID and user, and `SO_PEERCRED` on the Agent's
   connections names the engine (U4). A socket a running engine answers on
   is never replaced.
-- `ifup` (E10) runs as the engine user with the ambient `CAP_NET_ADMIN`,
-  not as root: address, MTU, link up, and a check of the socket's owner,
-  group and mode.
+- `ifup` (E10) runs as the engine user with the same ambient
+  capabilities (it needs `CAP_NET_ADMIN`), not as root: address, MTU,
+  link up, and a check of the socket's owner, group and mode.
 - The engine keeps running when the Agent stops or is upgraded (no
   `PartOf`/`BindsTo` on the Agent, E12). It never receives a key from a
   file: the Agent sets it over UAPI.
@@ -250,6 +260,12 @@ Requirement IDs are those of the Phase 1 contract; files are under
 - **AmneziaWG nodes:** a restart of an engine (upgrade, `--reconfigure`,
   `systemctl restart nftables`) drops all its peers until the Agent
   restores them; every customer on it handshakes again.
-- **AmneziaWG nodes:** the engine user holds `CAP_NET_ADMIN`; whoever
-  runs code as `routevpn-awg` can change the host's network configuration
-  (but not files outside `/run/amneziawg`).
+- **AmneziaWG nodes:** the engine user holds `CAP_NET_ADMIN` and
+  `CAP_NET_BIND_SERVICE`; whoever runs code as `routevpn-awg` can change
+  the host's network configuration and bind ports below 1024 (but not
+  write files outside `/run/amneziawg`). That includes free TCP ports,
+  not only the UDP listen port, and the Agent can make the engine listen
+  on any free UDP port below 1024 (for example 53 or 123) through UAPI
+  `listen_port`; the port comes from the node's own configuration
+  (`--awg`), never from the Core. `SocketBindAllow=udp` with
+  `SocketBindDeny=any` would narrow this to UDP and is not set yet.

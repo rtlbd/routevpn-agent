@@ -38,6 +38,8 @@ mkdir -p .e2e-work
 work=$(mktemp -d "$PWD/.e2e-work/awg-gate.XXXXXX")
 results=$root/.e2e-work/awg-gate-results.json
 port=41820
+# The adapter's integration tests: a port below 1024 (the fleet default).
+low_port=443
 fail=0
 
 cleanup() {
@@ -192,9 +194,17 @@ docker cp "$p-srv:/w/results.json" "$results" 2>/dev/null && echo "test-awg: mea
 
 if [ -d internal/engine/awg ]; then
   echo "== the adapter's integration tests (internal/engine/awg, tag awg)" >&2
-  run_node "$p-int" rvawg1
-  prepare_node "$p-int" rvawg1 41821
+  # On UDP 443 with Debian's unprivileged port floor (Docker lowers it to 0
+  # in a container): the engine binds the port the Agent sets, so this
+  # proves the unit's CAP_NET_BIND_SERVICE (supervise.sh grants the same).
+  run_node "$p-int" rvawg1 --sysctl net.ipv4.ip_unprivileged_port_start=1024
+  prepare_node "$p-int" rvawg1 "$low_port"
   wait_engine "$p-int" /run/amneziawg/rvawg1.sock
+  floor=$(docker exec "$p-int" cat /proc/sys/net/ipv4/ip_unprivileged_port_start)
+  if [ "$floor" != 1024 ]; then
+    echo "test-awg: FAIL: ip_unprivileged_port_start is $floor in $p-int, not 1024: UDP $low_port would not test CAP_NET_BIND_SERVICE" >&2
+    fail=1
+  fi
   CGO_ENABLED=0 go test -c -tags awg -o "$work/awgpkg.test" ./internal/engine/awg
   docker exec "$p-int" mkdir -p /w
   docker cp "$work/awgpkg.test" "$p-int:/w/awgpkg.test"
@@ -208,6 +218,7 @@ if [ -d internal/engine/awg ]; then
   fi
   rc=0
   docker exec -u "$user" -w /w "$p-int" env AWG_TEST_SOCKET=/run/amneziawg/rvawg1.sock AWG_TEST_SOCKET_DIR=/run/amneziawg \
+    AWG_TEST_PORT="$low_port" \
     AWG_TEST_ENGINE_UID="$(docker exec "$p-int" id -u routevpn-awg)" \
     AWG_TEST_UAPI_GID="$(docker exec "$p-int" getent group routevpn-uapi | cut -d: -f3)" \
     /w/awgpkg.test -test.v -test.count=1 -test.timeout 20m || rc=$?

@@ -72,7 +72,9 @@
 #   --engine xui|awg      xui (the default): the 3x-ui node described above,
 #                         unchanged. awg: amneziawg-go in its own hardened
 #                         unit per interface; no 3x-ui option is accepted
-#   --awg IFACE:PORT:CIDR an engine interface rvawgN, its UDP port and IPv4
+#   --awg IFACE:PORT:CIDR an engine interface rvawgN, its UDP port (1 to
+#                         65535 but 51820; below 1024, e.g. 443, works: the
+#                         engine unit holds CAP_NET_BIND_SERVICE) and IPv4
 #                         subnet (repeatable); --engines then maps engine IDs
 #                         to interfaces (default=IFACE when there is one)
 #   --uplink IFACE        the interface to the Internet (default: the one of

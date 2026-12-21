@@ -31,8 +31,9 @@ and run it twice: the second run must change nothing.
 Phase 1 (the Core's ADR-0048 §15.2) on the real, pinned amneziawg-go
 (`test/awg/pins.sh`: v3.1.20261116, commit 08fe3d33). Nothing touches the
 host's network: every engine runs in a container (`--cap-add NET_ADMIN
---device /dev/net/tun`, its own network namespace), on UDP 41820, with
-interfaces `rvawg0`, `rvawg1` and `rvcli0`; the host's `wg*`/`awg*`
+--device /dev/net/tun`, its own network namespace), on UDP 41820 (`rvawg1`
+of the integration tests on UDP 443), with interfaces `rvawg0`, `rvawg1`
+and `rvcli0`; the host's `wg*`/`awg*`
 interfaces, UDP 51820, `/etc/wireguard`, `/etc/amnezia` and the host's
 nftables and sysctls are never used.
 
@@ -54,8 +55,9 @@ What it does:
 2. A server container runs `rvawg0` as `routevpn-awg@rvawg0.service`
    would. `test/awg/supervise.sh` stands in for systemd, which does not
    run as PID 1 there: `helper check` as root, `helper exec` as
-   `routevpn-awg` with only `CAP_NET_ADMIN`, `helper ifup`, and
-   `Restart=on-failure` after 2 s. Two client containers run an engine each
+   `routevpn-awg` with only `CAP_NET_ADMIN` and `CAP_NET_BIND_SERVICE`
+   (the unit's two; `deploy/units_test.go` keeps them equal), `helper
+   ifup`, and `Restart=on-failure` after 2 s. Two client containers run an engine each
    (A at 10.200.0.2, B at 10.200.0.3) and share their sockets with the
    server container.
 3. When `deploy/routevpn-awg@.service` is in the tree it runs
@@ -68,7 +70,11 @@ What it does:
 5. When `internal/engine/awg` is in the tree, it runs that package's
    integration tests (`-tags awg`). They run as `routevpn-agent` against a
    second engine `rvawg1` (`AWG_TEST_SOCKET`, `AWG_TEST_SOCKET_DIR`,
-   `AWG_TEST_ENGINE_UID`, `AWG_TEST_UAPI_GID`). It also adds the gate's
+   `AWG_TEST_ENGINE_UID`, `AWG_TEST_UAPI_GID`). That engine listens on
+   UDP 443 (`AWG_TEST_PORT`) in a container started with
+   `--sysctl net.ipv4.ip_unprivileged_port_start=1024`, Debian's value
+   (Docker otherwise sets 0), so `SetEngine` succeeds only if the engine
+   holds `CAP_NET_BIND_SERVICE`. It also adds the gate's
    adapter variant (`-tags awg,awgadapter`): tests 2, 3, 4 and 8 go through
    `awg.New` as well as through raw UAPI. Without the package both are
    reported as SKIP.
@@ -494,8 +500,9 @@ notes, with the date.
    it must print nothing about the routevpn units. Then run
    `systemd-analyze security routevpn-awg@rvawg0.service` and record the
    "Overall exposure level". In a container (systemd 255, `--offline`,
-   Ubuntu 24.04 userland) it was 1.8 OK; Debian 13's systemd may score it
-   differently.
+   Ubuntu 24.04 userland) it was 1.8 OK, and 1.9 OK with
+   `CAP_NET_BIND_SERVICE` added (systemd 255, `--offline`, on the unit
+   file); Debian 13's systemd may score it differently.
 3. **Test 8 in full.** On the VM, with Docker, run
    `AWG_GATE_SCALE=65536 AWG_TEST_RUN=TestGate/test8 make test-awg` from a
    checkout. Record the fill time, RSS at 65,536 peers, CPU, the 1,000-peer

@@ -111,11 +111,11 @@ test-e2e: ## End-to-end test with a running Core stack, 3x-ui and an AmneziaWG c
 
 .PHONY: fmt
 fmt: ## Format code
-	gofmt -w cmd internal test
+	gofmt -w cmd internal test deploy
 
 .PHONY: fmt-check
 fmt-check: ## Fail if code is not formatted
-	@out=$$(gofmt -l cmd internal test api); if [ -n "$$out" ]; then echo "not formatted:"; echo "$$out"; exit 1; fi
+	@out=$$(gofmt -l cmd internal test api deploy); if [ -n "$$out" ]; then echo "not formatted:"; echo "$$out"; exit 1; fi
 
 .PHONY: vet
 vet: ## go vet (including the xui and awg integration tags)
