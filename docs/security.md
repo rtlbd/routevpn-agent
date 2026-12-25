@@ -46,6 +46,11 @@
 - No secret is logged: not the panel token, the enrolment token, the
   sealing key or a server key, sealed or not.
   `make test-e2e` checks the Agent's whole log for them.
+- The address a customer's device connects from (awg only, personal data)
+  goes to the Core with the peer's handshake and nowhere else: not to the
+  log or an error message, not to `agent.db`, not to `status`, health or
+  metrics. Its type (`engine.EndpointIP`) prints as `[address]`. The port
+  is dropped when the engine's reply is read.
 - The Agent never touches a 3x-ui client it did not create (`rv-` prefix).
 - Text from the panel or the Core is printed without control characters
   (no terminal escape sequences); a node ID from the Core must be a UUID.

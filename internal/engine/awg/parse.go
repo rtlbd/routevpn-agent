@@ -14,7 +14,8 @@ import (
 )
 
 // peerState is one peer as a get reports it, reduced to what the Agent
-// needs: no endpoint, and only whether a preshared key is set (G2).
+// needs: the endpoint without its port, and only whether a preshared key is
+// set (G2).
 type peerState struct {
 	key       [32]byte
 	ips       []netip.Prefix // in the engine's order
@@ -23,6 +24,10 @@ type peerState struct {
 	hsSec     int64
 	hsNsec    int64
 	rx, tx    uint64
+	// endpoint is where the peer connects from, nil when unknown. A pointer,
+	// because fmt prints an unexported field without its String or Format
+	// method: this way a printed peer shows a pointer, not the address.
+	endpoint *engine.EndpointIP
 }
 
 // devState is an engine's state as one get reports it.
@@ -281,10 +286,28 @@ func parsePeerLine(st *devState, p *peerState, key string, v []byte) error {
 		if string(v) != "1" {
 			return errors.New("not protocol version 1")
 		}
+	case "endpoint":
+		p.endpoint = parseEndpoint(v)
 	default:
-		// endpoint (dropped: a customer's address), and unknown lines.
+		// Unknown lines.
 	}
 	return nil
+}
+
+// parseEndpoint keeps the address of an endpoint (ip:port, [ip]:port) and
+// drops the port. Anything else is unknown (nil), not an error: the rest of
+// the peer still counts, and a customer's address never reaches a message
+// (netip's errors quote their input).
+func parseEndpoint(v []byte) *engine.EndpointIP {
+	ap, err := netip.ParseAddrPort(string(v))
+	if err != nil {
+		return nil
+	}
+	ip := engine.NewEndpointIP(ap.Addr())
+	if !ip.Known() {
+		return nil
+	}
+	return &ip
 }
 
 func decodeHex32(dst []byte, v []byte) bool {

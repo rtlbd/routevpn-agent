@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/rtlbd/routevpn-agent/api/gen/go/routevpn/agent/v1"
 	"github.com/rtlbd/routevpn-agent/internal/engine"
@@ -438,6 +444,97 @@ func TestHandshakeLoopBatches(t *testing.T) {
 	}
 	if a.activePeers != maxBatch+1 {
 		t.Errorf("active peers = %d", a.activePeers)
+	}
+}
+
+// The address a peer connects from travels with its handshakes only: a new
+// address alone is not reported, the next handshake has it, and nothing of
+// it is logged or stored.
+func TestHandshakeLoopEndpointIP(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "agent.db")
+	st, err := store.Open(dbPath, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, feed, logs := newFakeEngine(), &hsFeed{}, &logBuffer{}
+	eng.handshakes = feed.get
+	a := newTestAgent(t, agentOpts{eng: eng, st: st, log: newLog(logs)})
+	a.setView(testView(), nil)
+	setApplied(t, st, map[string]string{uid(1): "default"})
+	h := func(n int, ms int64, addr string) engine.Handshake {
+		x := engine.Handshake{PeerID: uid(n), UnixMilli: ms, Online: true}
+		if addr != "" {
+			x.EndpointIP = engine.NewEndpointIP(netip.MustParseAddr(addr))
+		}
+		return x
+	}
+	send := a.openSend(16)
+	expect := func(want ...string) func() {
+		return func() {
+			var got []string
+			for _, m := range drain(send) {
+				for _, x := range m.GetEvent().GetPeerHandshakes().GetHandshakes() {
+					got = append(got, x.GetPeerId()[len(x.GetPeerId())-1:]+"="+x.GetEndpointIp())
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("reported %q, want %q", got, want)
+			}
+		}
+	}
+	s := &steppedSleep{steps: []step{
+		{setup: func() { feed.set(h(1, 1000, "192.0.2.77"), h(2, 1000, ""), h(3, 0, "192.0.2.79")) }, check: expect("1=192.0.2.77", "2=")},
+		// Only the address changed.
+		{setup: func() { feed.set(h(1, 1000, "2001:db8:77::1"), h(2, 1000, "192.0.2.78")) }, check: expect()},
+		{setup: func() { feed.set(h(1, 2000, "2001:db8:77::1"), h(2, 1000, "192.0.2.78")) }, check: expect("1=2001:db8:77::1")},
+		// Not sent (no stream): the next round has the address of then.
+		{setup: func() {
+			a.mu.Lock()
+			a.send = nil
+			a.mu.Unlock()
+			feed.set(h(1, 3000, "192.0.2.80"))
+		}},
+		{setup: func() { send = a.openSend(16); feed.set(h(1, 3000, "192.0.2.81")) }, check: expect("1=192.0.2.81")},
+	}}
+	a.sleep = s.sleep
+	a.handshakeLoop(context.Background(), nil)
+	a.reportDrift(context.Background())
+
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(db), uid(1)) {
+		t.Fatal("the store file does not hold the applied peer: the check below would prove nothing")
+	}
+	for name, out := range map[string]string{"log": logs.String(), "store": string(db)} {
+		if strings.Contains(out, "192.0.2.") || strings.Contains(out, "2001:db8:77") {
+			t.Errorf("the %s holds an address", name)
+		}
+	}
+}
+
+// A full batch with the longest values stays far below the gateway's message
+// limit (4 MiB): the address adds at most 41 bytes to an entry.
+func TestHandshakeBatchSize(t *testing.T) {
+	hs := make([]*agentv1.PeerHandshake, maxBatch)
+	for i := range hs {
+		hs[i] = &agentv1.PeerHandshake{PeerId: uid(i), LatestHandshake: ts(time.Unix(1<<33, 999999999)), RxBytes: math.MaxUint64,
+			TxBytes: math.MaxUint64, CounterEpoch: "1700000000"}
+	}
+	msg := &agentv1.ConnectRequest{Body: &agentv1.ConnectRequest_Event{Event: &agentv1.Event{
+		Event: &agentv1.Event_PeerHandshakes{PeerHandshakes: &agentv1.PeerHandshakes{Handshakes: hs}}}}}
+	before := proto.Size(msg)
+	for _, h := range hs {
+		h.EndpointIp = engine.NewEndpointIP(netip.MustParseAddr("2001:db8:1111:2222:3333:4444:5555:6666")).Reveal()
+	}
+	after := proto.Size(msg)
+	t.Logf("%d handshakes: %d bytes, %d with addresses", maxBatch, before, after)
+	if after-before > 45*maxBatch || after > 4<<20/8 {
+		t.Errorf("%d bytes, %d with addresses", before, after)
 	}
 }
 

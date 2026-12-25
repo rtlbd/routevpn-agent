@@ -711,6 +711,9 @@ type Handshake struct {
 	UnixMilli int64
 	Rx, Tx    uint64 // live device counters (reset on every peer change of the inbound)
 	Online    bool
+	// EndpointIP is where the peer connects from. Only the awg engine
+	// reports it; it is unknown on 3x-ui.
+	EndpointIP EndpointIP
 }
 
 // DeviceEvent is the newest line 3x-ui logged about one inbound's

@@ -365,6 +365,12 @@ message PeerHandshake {
   uint64 rx_bytes = 3;
   uint64 tx_bytes = 4;
   string counter_epoch = 5;
+  // The address the device connects from, as the engine sees it: an IPv4 or
+  // IPv6 address in text form, without the port and without a zone. Personal
+  // data: neither side logs it, and the Agent does not store it. Empty when
+  // the engine does not report one (3x-ui, older Agents). The Core ignores a
+  // value that is not such an address and keeps the handshake (ADR-0058).
+  string endpoint_ip = 6;
 }
 
 // EngineRestarted reports that the engine restarted (counters reset, peers

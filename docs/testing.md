@@ -269,7 +269,9 @@ is in the image). It checks:
 3. the engine runs the Core's generated key and settings (`in_sync`);
 4. a device's peer is in the engine exactly when the Core says `active`;
 5. the official client on the configuration as issued: address, DNS, a
-   handshake, a 2 MiB download, the session and usage in the Core;
+   handshake, a 2 MiB download, the session and usage in the Core, and the
+   client's address on the session (ADR-0058; a Core without the column
+   `vpn_sessions.first_ip` skips this one, and the test says so);
 6. a second device with a Core-held key connects and is revoked while the
    first device's session stays the same: the handshake is unchanged on
    both ends and the counters are not reset (3x-ui resets every session
@@ -282,7 +284,8 @@ is in the image). It checks:
 11. a settings change reaches the engine (same key, new parameters): the old
     configuration stops, the customer is e-mailed, the new one moves 2 MiB;
 12. no token or private key (base64 or hex) appears in the Agent's or the
-    engine's logs, and the Agent logged no ERROR.
+    engine's logs, the client's address is not in the Agent's, and the
+    Agent logged no ERROR.
 
 An Agent with revision sync advertises `peersync.v1` on awg, but the node
 joins revision sync only when the Core's gateway has its rollout switch

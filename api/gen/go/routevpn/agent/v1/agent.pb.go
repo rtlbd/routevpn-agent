@@ -2090,9 +2090,15 @@ type PeerHandshake struct {
 	PeerId          string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
 	LatestHandshake *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=latest_handshake,json=latestHandshake,proto3" json:"latest_handshake,omitempty"`
 	// Cumulative engine counters since `counter_epoch` began.
-	RxBytes       uint64 `protobuf:"varint,3,opt,name=rx_bytes,json=rxBytes,proto3" json:"rx_bytes,omitempty"`
-	TxBytes       uint64 `protobuf:"varint,4,opt,name=tx_bytes,json=txBytes,proto3" json:"tx_bytes,omitempty"`
-	CounterEpoch  string `protobuf:"bytes,5,opt,name=counter_epoch,json=counterEpoch,proto3" json:"counter_epoch,omitempty"`
+	RxBytes      uint64 `protobuf:"varint,3,opt,name=rx_bytes,json=rxBytes,proto3" json:"rx_bytes,omitempty"`
+	TxBytes      uint64 `protobuf:"varint,4,opt,name=tx_bytes,json=txBytes,proto3" json:"tx_bytes,omitempty"`
+	CounterEpoch string `protobuf:"bytes,5,opt,name=counter_epoch,json=counterEpoch,proto3" json:"counter_epoch,omitempty"`
+	// The address the device connects from, as the engine sees it: an IPv4 or
+	// IPv6 address in text form, without the port and without a zone. Personal
+	// data: neither side logs it, and the Agent does not store it. Empty when
+	// the engine does not report one (3x-ui, older Agents). The Core ignores a
+	// value that is not such an address and keeps the handshake (ADR-0058).
+	EndpointIp    string `protobuf:"bytes,6,opt,name=endpoint_ip,json=endpointIp,proto3" json:"endpoint_ip,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2158,6 +2164,13 @@ func (x *PeerHandshake) GetTxBytes() uint64 {
 func (x *PeerHandshake) GetCounterEpoch() string {
 	if x != nil {
 		return x.CounterEpoch
+	}
+	return ""
+}
+
+func (x *PeerHandshake) GetEndpointIp() string {
+	if x != nil {
+		return x.EndpointIp
 	}
 	return ""
 }
@@ -3818,13 +3831,15 @@ const file_routevpn_agent_v1_agent_proto_rawDesc = "" +
 	"\x0ePeerHandshakes\x12@\n" +
 	"\n" +
 	"handshakes\x18\x01 \x03(\v2 .routevpn.agent.v1.PeerHandshakeR\n" +
-	"handshakes\"\xca\x01\n" +
+	"handshakes\"\xeb\x01\n" +
 	"\rPeerHandshake\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12E\n" +
 	"\x10latest_handshake\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x0flatestHandshake\x12\x19\n" +
 	"\brx_bytes\x18\x03 \x01(\x04R\arxBytes\x12\x19\n" +
 	"\btx_bytes\x18\x04 \x01(\x04R\atxBytes\x12#\n" +
-	"\rcounter_epoch\x18\x05 \x01(\tR\fcounterEpoch\"6\n" +
+	"\rcounter_epoch\x18\x05 \x01(\tR\fcounterEpoch\x12\x1f\n" +
+	"\vendpoint_ip\x18\x06 \x01(\tR\n" +
+	"endpointIp\"6\n" +
 	"\x0fEngineRestarted\x12#\n" +
 	"\rcounter_epoch\x18\x01 \x01(\tR\fcounterEpoch\"&\n" +
 	"\tPeerDrift\x12\x19\n" +

@@ -16,7 +16,10 @@ const maxBatch = 1000
 
 func usable(v *engine.View, err error) bool { return err == nil && v != nil && v.Fatal == "" }
 
-// handshakeLoop reports peers whose latest handshake advanced.
+// handshakeLoop reports peers whose latest handshake advanced, with the
+// address each connects from when the engine knows it. A new address alone is
+// not reported: the peer's next handshake (about every two minutes) has it.
+// The address goes nowhere but into the message to the Core (ADR-0058).
 func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 	last := map[string]int64{}
 	for a.sleep(ctx, a.o.Config.HandshakeInterval) {
@@ -45,7 +48,7 @@ func (a *Agent) handshakeLoop(ctx context.Context, _ *gateway.Conn) {
 				continue
 			}
 			batch = append(batch, &agentv1.PeerHandshake{PeerId: h.PeerID, LatestHandshake: ts(time.UnixMilli(h.UnixMilli)),
-				RxBytes: h.Rx, TxBytes: h.Tx, CounterEpoch: epoch})
+				RxBytes: h.Rx, TxBytes: h.Tx, CounterEpoch: epoch, EndpointIp: h.EndpointIP.Reveal()})
 		}
 		a.mu.Lock()
 		a.activePeers = online
