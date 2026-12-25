@@ -283,6 +283,18 @@ func TestIntegrationEngine(t *testing.T) {
 		t.Fatalf("Clients: %v %d", err, len(managed))
 	}
 
+	// The engine prints an endpoint as ip:port, and the adapter keeps the
+	// address (F22). A peer without one has none.
+	for in, want := range map[string]string{"192.0.2.77:5000": "192.0.2.77", "[2001:db8::7]:5000": "2001:db8::7"} {
+		reply = r.raw("set=1\npublic_key=" + hexKey([32]byte(desired[0].PublicKey)) + "\nupdate_only=true\nendpoint=" + in + "\n\n")
+		cur = r.peers()
+		ep := cur[[32]byte(desired[0].PublicKey)].endpoint
+		if !strings.HasPrefix(reply, "errno=0") || ep == nil || ep.Reveal() != want || cur[[32]byte(desired[1].PublicKey)].endpoint != nil {
+			t.Fatalf("endpoint %s: %q", in, reply)
+		}
+	}
+	t.Log("proven: get prints a known endpoint as ip:port")
+
 	// Wipe: replace_peers, read back empty.
 	if err := r.e.Wipe(ctx, "it"); err != nil {
 		t.Fatal(err)

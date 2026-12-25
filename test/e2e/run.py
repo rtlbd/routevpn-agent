@@ -1222,6 +1222,13 @@ def main_awg():
     sessions = wait("the Core to record the session from the Agent's handshake report",
                     lambda: (lambda s: s if isinstance(s, list) and s else None)(api("GET", "/api/v1/vpn/sessions", cust)), 60, 2)
     check(len(sessions) >= 1, f"session recorded ({len(sessions)})")
+    # to_jsonb: a Core without the column (before its ADR-0058) is not an error.
+    origin = core_sql("SELECT CASE WHEN to_jsonb(s) ? 'first_ip' THEN coalesce(to_jsonb(s)->>'first_ip', 'none') ELSE 'no column' END "
+                      f"FROM vpn_sessions s WHERE user_id = '{cust_id}' ORDER BY started_at LIMIT 1")
+    if origin == "no column":
+        print("  SKIP  the address the device connects from: this Core does not keep it yet (ADR-0058)", flush=True)
+    else:
+        check(origin == OFFICIAL_IP, f"the session has the address the client connects from ({origin})")
 
     def usage():
         u = api("GET", "/api/v1/usage", cust)
@@ -1368,6 +1375,7 @@ def main_awg():
     forms = [token] + keys + [base64.b64decode(k).hex() for k in keys]
     check(not any(s in logs or s in node_logs for s in forms),
           "no enrolment token, device or server private key (base64 or hex) in the Agent's or the engine's logs")
+    check(OFFICIAL_IP not in logs, "the address the client connects from is not in the Agent's log")
     errors = [line for line in logs.splitlines() if "level=ERROR" in line]
     check(not errors, f"no ERROR lines in the Agent's log ({len(errors)})")
     print("\n".join(line for line in logs.splitlines() if "level=WARN" in line)[:2000])

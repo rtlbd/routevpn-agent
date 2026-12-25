@@ -142,6 +142,7 @@ func TestClientsAndHandshakes(t *testing.T) {
 		pa := d.peers[[32]byte(a.PublicKey)]
 		pa.rx, pa.tx = 100, 200
 		pa.hsSec, pa.hsNsec = now.Add(-10*time.Second).Unix(), 0
+		pa.endpoint = "[::ffff:192.0.2.77]:5000"
 		pb := d.peers[[32]byte(b.PublicKey)]
 		pb.psk[3] = 1
 		pb.hsSec = now.Add(-200 * time.Second).Unix()
@@ -170,12 +171,13 @@ func TestClientsAndHandshakes(t *testing.T) {
 	for _, x := range hs {
 		switch x.PeerID {
 		case a.ID:
-			if !x.Online || x.Rx != 100 || x.UnixMilli != now.Add(-10*time.Second).UnixMilli() || x.InboundID != 1 {
+			if !x.Online || x.Rx != 100 || x.UnixMilli != now.Add(-10*time.Second).UnixMilli() || x.InboundID != 1 ||
+				x.EndpointIP.Reveal() != "192.0.2.77" {
 				t.Fatalf("a %+v", x)
 			}
 		case b.ID:
-			if x.Online {
-				t.Fatal("b is 200 s old")
+			if x.Online || x.EndpointIP.Known() {
+				t.Fatal("b is 200 s old and has no endpoint")
 			}
 		case c.ID:
 			if x.Online || x.UnixMilli != 0 {

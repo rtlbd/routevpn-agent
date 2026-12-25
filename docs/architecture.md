@@ -36,7 +36,7 @@ out: to the Core's node gateway and to the panel on loopback.
 | heartbeat | the Core's (default 30 s) | health (OK / DEGRADED / DOWN), engines, system metrics (CPU, memory, network over all interfaces but loopback, uptime; load averages, swap and the root filesystem as `metrics.host`, left out when any of them cannot be read), host facts (`host_info`: os-release `PRETTY_NAME`, kernel release, architecture, CPU model and cores, the 3x-ui and Xray versions the panel reports, the engine backend `engine_backend` (`xui` or `awg`, always sent, also while the engine is down) and with `awg` the pinned amneziawg-go release `awg_version` from `AWG_VERSION_FILE`, empty when that file is missing or malformed), capabilities, the sealing public key, how long the previous heartbeat call took (`previous_round_trip`: the node's latency to the Core; not sent on the first call, after a failed one, or above 60 s) |
 | stream | always open, reconnects with backoff | receives commands, sends results and events |
 | monitor | 30 s | re-reads the panel; restores engine settings changed by hand; when Xray restarted, checks for drift, then reports `EngineRestarted` |
-| handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced; reads 3x-ui's AmneziaWG device failures for health |
+| handshake | `HANDSHAKE_INTERVAL` | `PeerHandshake` for handshakes that advanced, on awg with the address the peer connects from ([below](#peer-addresses)); reads 3x-ui's AmneziaWG device failures for health |
 | usage | `USAGE_INTERVAL` | `PeerUsage` with per-peer epochs and sequence numbers |
 | drift | `DRIFT_INTERVAL` | `PeerDrift` when 3x-ui differs from what was applied; on a sync node also a local reconcile now, also for an engine key no peer names (not in `PeerDrift`) |
 | renew | at the Core's `renew_after` | new key and certificate, swapped in without a restart |
@@ -68,6 +68,18 @@ fails for some engines' devices, or when Xray is not running; otherwise
 handshake loop ([3x-ui.md](3x-ui.md#runtime-facts)). Engines that are left out while another works
 appear only in the message, so one bad extra inbound does not take the node
 out of service.
+
+### Peer addresses
+
+On awg, `PeerHandshake.endpoint_ip` is the address the device connects
+from, as the engine has it (the Core's ADR-0058): without the port, IPv4
+or IPv6, empty when the engine reports none or one with a zone. The 3x-ui
+engine always leaves it empty. It does not change what is reported when:
+a device that moved to another network is reported with its next handshake
+(about every two minutes while it is in use), not before. At most 1,000
+handshakes go in one message, about 130 kB with an IPv6 address each (the
+gateway's limit is 4 MiB). The address is never logged or stored
+([security.md](security.md#what-never-happens)).
 
 ## Commands
 

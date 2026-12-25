@@ -54,6 +54,7 @@ tests' fake UAPI server (`fakeuapi_test.go`, structured like
 | F19 | On a host without IPv6, the bind opens UDP/IPv4 and then the failed `udp6` listen overwrites the port with 0: `get` reports no `listen_port` although the engine listens | `conn/bind_std.go:159-165`, `198`; `device/device.go:544` | source, **real** |
 | F20 | `listen_port` rebinds the UDP socket even when unchanged | `device/uapi.go:316-331`, `device/device.go:525-562` | source |
 | F21 | Engine error messages can carry values (`allowed_ip` parse errors print the address) | `device/uapi.go:696-699`, `240` | real |
+| F22 | `get` prints a peer's `endpoint` as `ip:port` (`[ipv6]:port`) once the engine knows one, set or learned from the peer's packets, and no line before | `device/uapi.go:198-202`, `conn/bind_std.go:118-120` | source, fake |
 
 **Fleet nodes** (ADR-0048 Phase 3). A node with exactly one engine,
 called `default`, whose IPv4 subnet is the whole fleet range
@@ -126,7 +127,7 @@ the engine (UAPI has no names; the Agent's store maps IDs to keys through
 | `Reconcile` | the same over the view's engines only; every key there that is not a desired peer's on its engine is removed, foreign keys included, except keys of desired peers that failed |
 | `Remove` | the key from `Directory.Peer` at call time (plus the key last seen for the ID), removed from every engine and read back. With revision sync the Agent's `Directory.Peer` returns the record a pending remove kept when the desired record is already gone ([architecture.md](architecture.md#revision-sync-peersyncv1)) |
 | `Clients` | peers of the engines usable at the last Inspect, named via `Directory.Peers`; `Extras` when a preshared key, a keepalive, or addresses other than the desired ones; owner `""` for a key no desired peer has |
-| `Handshakes` | from `get`; `Online` when the last handshake is under 180 s old; no device events (nil) |
+| `Handshakes` | from `get`; `Online` when the last handshake is under 180 s old; `EndpointIP`, the address the peer connects from (G2); no device events (nil) |
 | `SetEngine` | one device-only set (U9), then a fresh `get` that must show the key's public half and exactly these parameters; nothing written when the engine already runs them; `listen_port` written only when it differs (F20). Accepts the static `Info` from `Configured` (only `ID` is used) |
 | `PrivateKey` | a `get` keeping only the private key, checked against the known public key; the caller clears it |
 | `Wipe` | the only `replace_peers=true`, then read back zero peers; idempotent; an engine that is down holds nothing (no error) |
@@ -210,7 +211,8 @@ engine user bound to it.
 | U10-U12 | Validation before any write | `apply.go` `validate`, `TestValidation*`, `TestMaxPeers` |
 | U13 | Read-back, retries with bisection, no result from errnos | `apply.go`, `TestUncertainBatchBisection`, `TestPartialCreateIsRemovedAndRecreated`, `TestKillMidSet`, `TestEngineRefusesTooManyPeers`, `TestRemoveUnverifiable` |
 | G1 | Secret types never print, log or marshal | `secret.go`, `TestSecretRedacted` |
-| G2 | Streaming parser: line ≤ 4 KiB, ≤ `MaxPeers`+1 peers, ≤ 64 MiB; keeps only what is needed (no endpoint; `preshared_key` → a flag; `private_key` → public key, wiped); errors carry a line number and a known key name only | `parse.go`, `TestParseGet*`, `FuzzParseGet` |
+| G2 | Streaming parser: line ≤ 4 KiB, ≤ `MaxPeers`+1 peers, ≤ 64 MiB; keeps only what is needed (`endpoint` → its address, the port dropped at once, IPv4-mapped as IPv4; `preshared_key` → a flag; `private_key` → public key, wiped); an `endpoint` that is malformed or has a zone means no address and never fails the parse; errors carry a line number and a known key name only | `parse.go`, `TestParseGet*`, `FuzzParseGet` |
+| ADR-0058 | A peer's address is only for the Core (`PeerHandshake.endpoint_ip`, the Core's ADR-0058): its type never prints, logs or marshals it, and it is never stored | `../endpoint.go`, `TestEndpointIPRedacted`, `TestParseGetEndpoint`; `internal/agent`, `TestHandshakeLoopEndpointIP` |
 | G4 | Logs: counts, engine ID, interface, errno, durations, peer IDs only; no keys or addresses | `apply.go`, `settings.go` |
 
 The Agent has no metrics endpoint; there are none for this engine.

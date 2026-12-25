@@ -479,8 +479,8 @@ func (e *Engine) Clients(ctx context.Context) (map[string]*engine.Current, map[s
 	return managed, owners, nil
 }
 
-// Handshakes reads the latest handshake and counters of every named peer
-// on the view's engines. Online means a handshake within the last 180 s.
+// Handshakes reads the latest handshake, counters and address of every named
+// peer on the view's engines. Online means a handshake within the last 180 s.
 // There are no device events on this engine (nil map).
 func (e *Engine) Handshakes(ctx context.Context, v *engine.View) ([]engine.Handshake, map[int]engine.DeviceEvent, error) {
 	_, byKey, err := e.directory()
@@ -508,6 +508,9 @@ func (e *Engine) Handshakes(ctx context.Context, v *engine.View) ([]engine.Hands
 				at := time.Unix(p.hsSec, p.hsNsec)
 				h.UnixMilli = at.UnixMilli()
 				h.Online = now.Sub(at) < onlineWindow
+			}
+			if p.endpoint != nil {
+				h.EndpointIP = *p.endpoint
 			}
 			out = append(out, h)
 		}
